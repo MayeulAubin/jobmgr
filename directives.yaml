@@ -32,12 +32,16 @@ projects:
   fof_redo:
     match:
       name: ^fofredo_
-  ref12:
+  ref12_gadget:
     match:
-      name: ^(ref_gadget_12|val_halos_12|halos_12)
-      command: ref_12_seed10010
+      name: ^ref_gadget_12
     priority: 72
     max_jobs: 1
+  ref12:
+    match:
+      name: ^(val_halos_12|halos_12)
+      command: ref_12_seed10010
+    priority: 72
   silmarilli_val:
     match:
       workdir: (/home/aubin/data|/automnt/data100/aubin)/Silmarilli
