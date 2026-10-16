@@ -1,0 +1,59 @@
+# Edited by `jm` commands as well as by hand; the daemon re-reads it every sweep. See README.md.
+interval_minutes: 30
+sweep_seconds: 60
+office:
+  days:
+  - 1
+  - 2
+  - 3
+  - 4
+  - 5
+  start: 08:30
+  end: '19:30'
+  holidays: []
+limits:
+  office: 3
+  office_test_extra: 2
+  night: 6
+  night_below_75: 9
+  night_below_50: 12
+test_max_minutes: 60
+protect_office_hours: true
+default_priority: 50
+projects:
+  viz:
+    match:
+      workdir: ^(/home/aubin|/home/aubin/data|/automnt/data100/aubin)/Visualisation
+      name: ^(viz|vizdm|ea_|tl_|v_)
+  lulo:
+    match:
+      workdir: ^/home/aubin/sCOLA_LULO
+  fof_redo:
+    match:
+      name: ^fofredo_
+  ref12:
+    match:
+      name: ^(ref_gadget_12|val_halos_12|halos_12)
+      command: ref_12_seed10010
+  silmarilli_val:
+    match:
+      workdir: (/home/aubin/data|/automnt/data100/aubin)/Silmarilli
+  other: {}
+priority_rules: []
+exempt:
+  interactive: true
+  jobs: []
+  match: {}
+jobs:
+  adopt:
+  - '3848851'
+  - '3848849'
+  - '3848850'
+  - '3848847'
+  - '3848848'
+  - '3845717'
+  - '3845718'
+  priority: {}
+test_approvals: []
+notify:
+  command: null
