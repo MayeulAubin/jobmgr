@@ -25,6 +25,7 @@ projects:
     match:
       workdir: ^(/home/aubin|/home/aubin/data|/automnt/data100/aubin)/Visualisation
       name: ^(viz|vizdm|ea_|tl_|v_)
+    priority: 88
   lulo:
     match:
       workdir: ^/home/aubin/sCOLA_LULO
@@ -35,11 +36,24 @@ projects:
     match:
       name: ^(ref_gadget_12|val_halos_12|halos_12)
       command: ref_12_seed10010
+    priority: 72
+    max_jobs: 1
   silmarilli_val:
     match:
       workdir: (/home/aubin/data|/automnt/data100/aubin)/Silmarilli
   other: {}
-priority_rules: []
+priority_rules:
+- match:
+    name: ^fofredo_\d+_nt40_r2_
+  priority: 75.0
+  note: fof_redo fiducial nt40_r2
+- match:
+    name: ^fofredo_
+  priority: 55.0
+  note: fof_redo other configs
+- match:
+    name: ^b7_loop
+  priority: 60.0
 exempt:
   interactive: true
   jobs: []
@@ -53,7 +67,36 @@ jobs:
   - '3848848'
   - '3845717'
   - '3845718'
-  priority: {}
+  - '3848865'
+  - '3848866'
+  - '3848867'
+  - '3848868'
+  - '3848869'
+  - '3848870'
+  - '3848871'
+  - '3848872'
+  - '3848873'
+  - '3848874'
+  - '3848875'
+  - '3848876'
+  - '3848877'
+  priority:
+    '3848865': 85.0
+    '3848866': 80.0
+    '3848867': 80.0
+    '3848868': 80.0
+    '3848869': 80.0
+    '3848870': 80.0
+    '3848871': 80.0
+    '3848872': 80.0
+    '3848873': 80.0
+    '3848874': 80.0
+    '3848875': 80.0
+    '3848876': 80.0
+    '3848877': 80.0
+    '3848851': 90.0
+    '3848847': 70.0
+    '3848848': 70.0
 test_approvals: []
 notify:
   command: null

@@ -315,7 +315,7 @@ def decide(jobs, d, state, t, usage):
     # load already committed = running jobs. Pending jobs (held, or released earlier but not started yet) are all
     # re-decided below in priority order, so a released job that no longer fits (e.g. at 08:30) is held again.
     main_used = lane_used = overlap = 0.0
-    per_proj = {}
+    per_proj, per_proj_n = {}, {}
     running_ends = []  # (end, eq) of jobs counted in main budget, for the backfill reservation
     for j in jobs:
         if not j.active:
@@ -326,6 +326,7 @@ def decide(jobs, d, state, t, usage):
             main_used += j.eq
             running_ends.append((end_of(j), j.eq))
         per_proj[j.project] = per_proj.get(j.project, 0.0) + j.eq
+        per_proj_n[j.project] = per_proj_n.get(j.project, 0) + 1
         if end_of(j) > nos:
             overlap += j.eq
 
@@ -346,6 +347,8 @@ def decide(jobs, d, state, t, usage):
             why = "project paused"
         elif cap is not None and per_proj.get(j.project, 0.0) + j.eq > cap + eps:
             why = f"project cap {cap}"
+        elif pconf.get("max_jobs") is not None and per_proj_n.get(j.project, 0) + 1 > pconf["max_jobs"]:
+            why = f"project max_jobs {pconf['max_jobs']}"
         elif protect and t + dt.timedelta(minutes=j.limit_min) > nos and overlap + j.eq > office_lim + eps:
             why = f"would run into office hours ({overlap:.2f}+{j.eq:.2f} > {office_lim} at {nos:%a %H:%M})"
         elif main_used + j.eq <= b["main"] + eps:
@@ -368,6 +371,7 @@ def decide(jobs, d, state, t, usage):
                 main_used += j.eq
                 running_ends.append((end_of(j), j.eq))
             per_proj[j.project] = per_proj.get(j.project, 0.0) + j.eq
+            per_proj_n[j.project] = per_proj_n.get(j.project, 0) + 1
             if end_of(j) > nos:
                 overlap += j.eq
             if j.held:

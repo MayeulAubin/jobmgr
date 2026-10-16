@@ -67,4 +67,10 @@ assert rel == ["fof_redo"], (rel, [w for _, w in notes])
 D4 = dict(D, projects=dict(D["projects"], lulo={"paused": True}, viz={"max": 1}))
 b, rel, _, _ = run([job("lulo"), job("viz"), job("viz")], fri11, d=D4)
 assert rel == ["viz"], rel
+# max_jobs: one running ref12 job blocks the next; with none running only one of two is released
+D5 = dict(D, projects=dict(D["projects"], ref12={"max_jobs": 1}))
+b, rel, _, _ = run([job("ref12", state="RUNNING", held=False, end=fri21 + dt.timedelta(hours=2)), job("ref12")], fri21, d=D5)
+assert rel == [], rel
+b, rel, _, _ = run([job("ref12"), job("ref12"), job("lulo")], fri21, d=D5)
+assert rel == ["ref12", "lulo"], rel
 print("all policy checks passed")
