@@ -18,6 +18,8 @@ A **node equivalent (eq)** is 1 GPU for a GPU job, or else 128 CPU cores. Fracti
   idle cores are not available); down or rebooting nodes are left out.
 * `protect_office_hours`: at night, a job is released only if all jobs still running at the next office start (judged
   by their time limits) fit in the 3-eq office budget. Weekends count as night, from Friday 19:30 to Monday 08:30.
+  A project with `stops_by: "HH:MM"` (e.g. the night-only Gadget segments, which checkpoint at 07:00) is judged to end
+  at that time if it comes before its time limit; this end is also used for the backfill check.
 * Within the budget, jobs are released by priority (see below), ties by submit time.
   A smaller, lower-priority job may fill a gap only if its time limit ends before the first blocked higher-priority job
   could start (EASY backfill), so a 3-node job is not starved by single-node jobs.

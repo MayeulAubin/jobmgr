@@ -307,10 +307,22 @@ def decide(jobs, d, state, t, usage):
     office_lim = d["limits"]["office"]
     protect = d.get("protect_office_hours", True) and not office
 
-    def end_of(job):  # expected end, by time limit
+    def stops_by(job, start):  # project `stops_by: "HH:MM"`: its jobs stop themselves at that time (night-only jobs)
+        hhmm = (projects.get(job.project) or {}).get("stops_by")
+        if not hhmm:
+            return None
+        h, m = map(int, str(hhmm).split(":"))
+        s = start.replace(hour=h, minute=m, second=0, microsecond=0)
+        return s if s > start else s + dt.timedelta(days=1)
+
+    def end_of(job):  # expected end, by time limit (or the project's stops_by, if earlier)
         if job.active and job.end:
-            return dt.datetime.fromtimestamp(job.end)
-        return t + dt.timedelta(minutes=job.limit_min or 60 * 24 * 7)
+            end = dt.datetime.fromtimestamp(job.end)
+            start = dt.datetime.fromtimestamp(job.start) if job.start else t
+        else:
+            end, start = t + dt.timedelta(minutes=job.limit_min or 60 * 24 * 7), t
+        sb = stops_by(job, start)
+        return min(end, sb) if sb else end
 
     # load already committed = running jobs. Pending jobs (held, or released earlier but not started yet) are all
     # re-decided below in priority order, so a released job that no longer fits (e.g. at 08:30) is held again.
@@ -349,7 +361,7 @@ def decide(jobs, d, state, t, usage):
             why = f"project cap {cap}"
         elif pconf.get("max_jobs") is not None and per_proj_n.get(j.project, 0) + 1 > pconf["max_jobs"]:
             why = f"project max_jobs {pconf['max_jobs']}"
-        elif protect and t + dt.timedelta(minutes=j.limit_min) > nos and overlap + j.eq > office_lim + eps:
+        elif protect and end_of(j) > nos and overlap + j.eq > office_lim + eps:
             why = f"would run into office hours ({overlap:.2f}+{j.eq:.2f} > {office_lim} at {nos:%a %H:%M})"
         elif main_used + j.eq <= b["main"] + eps:
             ok = True
@@ -362,7 +374,7 @@ def decide(jobs, d, state, t, usage):
         else:
             why = f"budget full ({main_used:.2f}+{j.eq:.2f} > {b['main']})"
         if ok and reservation is not None and not lane:
-            if t + dt.timedelta(minutes=j.limit_min) > reservation:
+            if end_of(j) > reservation:
                 ok, why = False, f"backfill would delay a higher-priority job (reserved {reservation:%a %H:%M})"
         if ok:
             if lane:

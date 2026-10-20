@@ -73,4 +73,12 @@ b, rel, _, _ = run([job("ref12", state="RUNNING", held=False, end=fri21 + dt.tim
 assert rel == [], rel
 b, rel, _, _ = run([job("ref12"), job("ref12"), job("lulo")], fri21, d=D5)
 assert rel == ["ref12", "lulo"], rel
+# stops_by: a night-only job with a long time limit that stops itself at 07:30 does not count as running into office hours
+tue22 = dt.datetime(2026, 10, 20, 22, 30)
+js = [job("lulo", state="RUNNING", held=False, end=tue22 + dt.timedelta(hours=11)), job("ref12", eq=3, mins=675)]
+b, rel, notes, _ = run(js, tue22)
+assert rel == [], rel
+D6 = dict(D, projects=dict(D["projects"], ref12={"stops_by": "07:30"}))
+b, rel, _, _ = run(js, tue22, d=D6)
+assert rel == ["ref12"], rel
 print("all policy checks passed")
