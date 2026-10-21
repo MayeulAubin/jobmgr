@@ -296,6 +296,9 @@ def sort_key(job, d):
     return (-priority(job, d)[0], job.submit, int(job.jobid), task)
 
 
+EST_MARGIN = dt.timedelta(minutes=10)  # a released job estimated to start sooner than this counts as starting now
+
+
 def decide(jobs, d, state, t, usage):
     """Return (release ids, hold ids, report lines, approval requests)."""
     b = budget(t, d, usage)
@@ -303,9 +306,6 @@ def decide(jobs, d, state, t, usage):
     projects = d.get("projects") or {}
     managed = set(state["managed"])
     testlane = set(state["testlane"])
-    nos = next_office_start(t, d)
-    office_lim = d["limits"]["office"]
-    protect = d.get("protect_office_hours", True) and not office
 
     def stops_by(job, start):  # project `stops_by: "HH:MM"`: its jobs stop themselves at that time (night-only jobs)
         hhmm = (projects.get(job.project) or {}).get("stops_by")
@@ -315,20 +315,52 @@ def decide(jobs, d, state, t, usage):
         s = start.replace(hour=h, minute=m, second=0, microsecond=0)
         return s if s > start else s + dt.timedelta(days=1)
 
-    def end_of(job):  # expected end, by time limit (or the project's stops_by, if earlier)
+    def start_of(job):  # a released job that Slurm has not started yet counts from Slurm's estimated start
+        if job.pending and not job.held and job.start and job.start > (t + EST_MARGIN).timestamp():
+            return dt.datetime.fromtimestamp(job.start)
+        return t
+
+    def end_of(job, start=None):  # expected end, by time limit (or the project's stops_by, if earlier)
         if job.active and job.end:
             end = dt.datetime.fromtimestamp(job.end)
             start = dt.datetime.fromtimestamp(job.start) if job.start else t
         else:
-            end, start = t + dt.timedelta(minutes=job.limit_min or 60 * 24 * 7), t
+            start = start or start_of(job)
+            end = start + dt.timedelta(minutes=job.limit_min or 60 * 24 * 7)
         sb = stops_by(job, start)
         return min(end, sb) if sb else end
 
-    # load already committed = running jobs. Pending jobs (held, or released earlier but not started yet) are all
-    # re-decided below in priority order, so a released job that no longer fits (e.g. at 08:30) is held again.
-    main_used = lane_used = overlap = 0.0
+    # The main budget is a limit on RUNNING jobs over time. `slots` holds (start, end, eq) of running jobs and of the
+    # jobs released (or reserved) below; a job fits if the load stays within the budget of the time (office / night,
+    # unless protect_office_hours is off) over its whole expected run. Pending jobs (held, or released earlier but
+    # not started yet) are all re-decided in priority order, so a released job that no longer fits is held again.
+    boundaries = []
+    for k in range(-1, 16):
+        day = (t + dt.timedelta(days=k)).date()
+        for hm in (d["office"]["start"], d["office"]["end"]):
+            x = dt.datetime.combine(day, hhmm(hm))
+            if x > t:
+                boundaries.append(x)
+
+    def cap(x):
+        return budget(x, d, usage)["main"] if protect_all else b["main"]
+
+    slots = []
+
+    def load(x):
+        return sum(q for s0, e0, q in slots if s0 <= x < e0)
+
+    def conflict(s0, e0, eq):  # first time in [s0, e0) where adding eq exceeds the budget, else None
+        pts = sorted({s0} | {x for x in boundaries if s0 < x < e0} | {a for a, _, _ in slots if s0 < a < e0})
+        for x in pts:
+            if load(x) + eq > cap(x) + eps:
+                return x
+        return None
+
+    eps = 1e-6
+    protect_all = d.get("protect_office_hours", True)
+    main_used = lane_used = 0.0
     per_proj, per_proj_n = {}, {}
-    running_ends = []  # (end, eq) of jobs counted in main budget, for the backfill reservation
     for j in jobs:
         if not j.active:
             continue
@@ -336,17 +368,14 @@ def decide(jobs, d, state, t, usage):
             lane_used += j.eq
         else:
             main_used += j.eq
-            running_ends.append((end_of(j), j.eq))
+            slots.append((t, end_of(j), j.eq))
         per_proj[j.project] = per_proj.get(j.project, 0.0) + j.eq
         per_proj_n[j.project] = per_proj_n.get(j.project, 0) + 1
-        if end_of(j) > nos:
-            overlap += j.eq
 
     candidates = [j for j in jobs if j.pending and j.id in managed and not j.exempt]
     candidates.sort(key=lambda j: sort_key(j, d))
     release, hold, requests, notes = [], [], [], []
-    reservation = None  # EASY backfill: (shadow time) of the first blocked higher-priority job
-    eps = 1e-6
+    reserved = False  # EASY backfill: the first job blocked by the budget gets a reserved slot in the profile
     for j in candidates:
         pconf = projects.get(j.project) or {}
         if j.waits_on_dependency_or_begin(t):
@@ -354,53 +383,52 @@ def decide(jobs, d, state, t, usage):
                 hold.append(j)
             continue
         ok, why, lane = False, "", False
-        cap = pconf.get("max")
+        s0 = start_of(j)
+        e0 = end_of(j, s0)
+        cap_p = pconf.get("max")
         if pconf.get("paused"):
             why = "project paused"
-        elif cap is not None and per_proj.get(j.project, 0.0) + j.eq > cap + eps:
-            why = f"project cap {cap}"
+        elif cap_p is not None and per_proj.get(j.project, 0.0) + j.eq > cap_p + eps:
+            why = f"project cap {cap_p}"
         elif pconf.get("max_jobs") is not None and per_proj_n.get(j.project, 0) + 1 > pconf["max_jobs"]:
             why = f"project max_jobs {pconf['max_jobs']}"
-        elif protect and end_of(j) > nos and overlap + j.eq > office_lim + eps:
-            why = f"would run into office hours ({overlap:.2f}+{j.eq:.2f} > {office_lim} at {nos:%a %H:%M})"
-        elif main_used + j.eq <= b["main"] + eps:
-            ok = True
-        elif office and j.test and lane_used + j.eq <= b["test_extra"] + eps:
-            if approved(j, d, t):
-                ok, lane = True, True
-            else:
-                why = "test lane: waiting for approval (jm approve)"
-                requests.append(j)
         else:
-            why = f"budget full ({main_used:.2f}+{j.eq:.2f} > {b['main']})"
-        if ok and reservation is not None and not lane:
-            if end_of(j) > reservation:
-                ok, why = False, f"backfill would delay a higher-priority job (reserved {reservation:%a %H:%M})"
+            x = conflict(s0, e0, j.eq)
+            if x is None:
+                ok = True
+            elif office and j.test and x == t and lane_used + j.eq <= b["test_extra"] + eps:
+                if approved(j, d, t):
+                    ok, lane = True, True
+                else:
+                    why = "test lane: waiting for approval (jm approve)"
+                    requests.append(j)
+            else:
+                when = "" if x == t else f" at {x:%a %H:%M}"
+                why = f"budget full{when} ({load(x):.2f}+{j.eq:.2f} > {cap(x)})"
         if ok:
             if lane:
                 lane_used += j.eq
             else:
-                main_used += j.eq
-                running_ends.append((end_of(j), j.eq))
+                slots.append((s0, e0, j.eq))
+                if s0 <= t:
+                    main_used += j.eq
             per_proj[j.project] = per_proj.get(j.project, 0.0) + j.eq
             per_proj_n[j.project] = per_proj_n.get(j.project, 0) + 1
-            if end_of(j) > nos:
-                overlap += j.eq
             if j.held:
                 release.append((j, lane))
             continue
         if not j.held:
             hold.append(j)
-        notes.append((j, why))
-        # first job blocked only by the budget gets a reservation: when enough counted jobs end for it to fit
-        if reservation is None and why.startswith("budget full") and j.eq <= b["main"] + eps:
-            free, shadow = b["main"] - main_used, None
-            for e, q in sorted(running_ends):
-                free += q
-                if free + eps >= j.eq:
-                    shadow = e
+        # first job blocked only by the budget: reserve its earliest fitting slot, so smaller jobs fill around it
+        if not reserved and why.startswith("budget full") and j.eq <= max(cap(x) for x in [t] + boundaries) + eps:
+            dur = e0 - s0
+            for x in sorted({t} | {e for _, e, _ in slots if e > t} | set(boundaries)):
+                if conflict(x, x + dur, j.eq) is None:
+                    slots.append((x, x + dur, j.eq))
+                    why += f"; reserved {x:%a %H:%M}"
+                    reserved = True
                     break
-            reservation = shadow
+        notes.append((j, why))
     return b, main_used, lane_used, release, hold, notes, requests
 
 

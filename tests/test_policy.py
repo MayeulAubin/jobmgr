@@ -62,7 +62,11 @@ run_ = [job("lulo", state="RUNNING", held=False, end=fri21 + dt.timedelta(hours=
 big = job("ref12", eq=3, mins=600)
 D3 = dict(D, jobs={"priority": {big.id: 80}})
 b, rel, notes, _ = run(run_ + [big, job("fof_redo", mins=300), job("fof_redo", mins=90)], fri21, d=D3)
-assert rel == ["fof_redo"], (rel, [w for _, w in notes])
+assert rel == ["fof_redo", "fof_redo"], (rel, [w for _, w in notes])  # after 23:00 only ref12 (3 of 6) runs
+big = job("ref12", eq=6, mins=600)
+D3 = dict(D, jobs={"priority": {big.id: 80}})
+b, rel, notes, _ = run(run_ + [big, job("fof_redo", mins=300), job("fof_redo", mins=90)], fri21, d=D3)
+assert rel == ["fof_redo"], (rel, [w for _, w in notes])  # a 6-eq job: only the 1-h job ends before 23:00
 # pause and cap
 D4 = dict(D, projects=dict(D["projects"], lulo={"paused": True}, viz={"max": 1}))
 b, rel, _, _ = run([job("lulo"), job("viz"), job("viz")], fri11, d=D4)
@@ -81,4 +85,16 @@ assert rel == [], rel
 D6 = dict(D, projects=dict(D["projects"], ref12={"stops_by": "07:30"}))
 b, rel, _, _ = run(js, tue22, d=D6)
 assert rel == ["ref12"], rel
+# limit on RUNNING jobs: a released job that Slurm plans to start at 19:16 frees the budget until then for jobs
+# that end before it (Wed 11:30, office budget 3)
+wed11 = dt.datetime(2026, 10, 21, 11, 30)
+g = job("ref12", eq=3, mins=675, held=False); g.start = (wed11 + dt.timedelta(hours=7, minutes=46)).timestamp()
+D7 = dict(D, jobs={"priority": {g.id: 90}})
+b, rel, notes, _ = run([g, job("lulo", mins=1200), job("fof_redo", mins=120), job("fof_redo", mins=120),
+                        job("fof_redo", mins=120), job("fof_redo", mins=120)], wed11, d=D7)
+assert rel == ["fof_redo"] * 3, (rel, [w for _, w in notes])
+# the same job without a Slurm estimate (or one within 10 min) counts from now
+g.start = 0
+b, rel, notes, _ = run([g, job("fof_redo", mins=120)], wed11, d=D7)
+assert rel == [], (rel, [w for _, w in notes])
 print("all policy checks passed")

@@ -16,13 +16,18 @@ A **node equivalent (eq)** is 1 GPU for a GPU job, or else 128 CPU cores. Fracti
 
 * Cluster usage = allocated CPUs / (allocated + free CPUs). Draining nodes count only with their busy cores (their
   idle cores are not available); down or rebooting nodes are left out.
-* `protect_office_hours`: at night, a job is released only if all jobs still running at the next office start (judged
-  by their time limits) fit in the 3-eq office budget. Weekends count as night, from Friday 19:30 to Monday 08:30.
-  A project with `stops_by: "HH:MM"` (e.g. the night-only Gadget segments, which checkpoint at 07:00) is judged to end
-  at that time if it comes before its time limit; this end is also used for the backfill check.
-* Within the budget, jobs are released by priority (see below), ties by submit time.
-  A smaller, lower-priority job may fill a gap only if its time limit ends before the first blocked higher-priority job
-  could start (EASY backfill), so a 3-node job is not starved by single-node jobs.
+* The budget limits RUNNING jobs over time. Each job occupies its expected run: from now (or, for a job already
+  released but not started yet, from Slurm's estimated start when that is more than 10 min away) to its time limit.
+  A job is released only if the load stays within the budget of each moment of its run: office 3 eq, night 6/9/12.
+  So a released 3-node job that Slurm will only start at 19:16 leaves the budget to jobs that end before then.
+  Caveat: if Slurm starts a job earlier than it estimated, the load can briefly exceed the budget (nothing is
+  cancelled); the manager then releases nothing until it is back within the budget.
+* `protect_office_hours` (default true): night jobs that would still run at 08:30 count against the office budget
+  (false: the current regime's budget is used for the whole run). Weekends count as night, Fri 19:30 to Mon 08:30.
+  A project with `stops_by: "HH:MM"` (night-only jobs that stop themselves) is judged to end at that time if earlier.
+* Within the budget, jobs are released by priority (see below), ties by submit time. The first job blocked by the
+  budget gets a reserved slot at its earliest fitting time; smaller jobs fill around it only if they never delay it
+  (backfill), so a 3-node job is not starved by single-node jobs.
 * A job waiting on a dependency or a `--begin` time stays held until that wait is over. It is then released
   like any other job.
 
