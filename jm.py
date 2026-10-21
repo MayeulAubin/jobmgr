@@ -299,8 +299,10 @@ def sort_key(job, d):
 EST_MARGIN = dt.timedelta(minutes=10)  # a released job estimated to start sooner than this counts as starting now
 
 
-def decide(jobs, d, state, t, usage):
-    """Return (release ids, hold ids, report lines, approval requests)."""
+def decide(jobs, d, state, t, usage, forecast=None):
+    """Return (release ids, hold ids, report lines, approval requests). With a `forecast` dict, also fill it with
+    {job id: (expected start, source)}: "run" (started), "slurm" (Slurm's estimate of a released job) or "jm" (when
+    the manager expects to release a held job, by playing the held jobs forward in priority order)."""
     b = budget(t, d, usage)
     office = b["regime"] == "office"
     projects = d.get("projects") or {}
@@ -361,13 +363,14 @@ def decide(jobs, d, state, t, usage):
 
     slots = []
 
-    def load(x):
-        return sum(q for s0, e0, q in slots if s0 <= x < e0)
+    def load(x, sl=None):
+        return sum(q for s0, e0, q in (slots if sl is None else sl) if s0 <= x < e0)
 
-    def conflict(s0, e0, eq):  # first time in [s0, e0) where adding eq exceeds the budget, else None
-        pts = sorted({s0} | {x for x in boundaries if s0 < x < e0} | {a for a, _, _ in slots if s0 < a < e0})
+    def conflict(s0, e0, eq, sl=None):  # first time in [s0, e0) where adding eq exceeds the budget, else None
+        sl = slots if sl is None else sl
+        pts = sorted({s0} | {x for x in boundaries if s0 < x < e0} | {a for a, _, _ in sl if s0 < a < e0})
         for x in pts:
-            if load(x) + eq > cap(x) + eps:
+            if load(x, sl) + eq > cap(x) + eps:
                 return x
         return None
 
@@ -389,7 +392,7 @@ def decide(jobs, d, state, t, usage):
     candidates = [j for j in jobs if j.pending and j.id in managed and not j.exempt]
     candidates.sort(key=lambda j: sort_key(j, d))
     release, hold, requests, notes = [], [], [], []
-    reserved = False  # EASY backfill: the first job blocked by the budget gets a reserved slot in the profile
+    reserved, reserved_at = False, {}  # EASY backfill: the first job blocked by the budget gets a reserved slot in the profile
     for j in candidates:
         pconf = projects.get(j.project) or {}
         if j.waits_on_dependency_or_begin(t):
@@ -443,11 +446,63 @@ def decide(jobs, d, state, t, usage):
             for x in sorted({t} | {e for _, e, _ in slots if e > t} | set(boundaries)):
                 if conflict(x, x + dur, j.eq) is None:
                     slots.append((x, x + dur, j.eq))
+                    reserved_at[j.id] = (x, x + dur)
                     why += f"; reserved {x:%a %H:%M}"
                     reserved = True
                     break
         notes.append((j, why))
+    if forecast is not None:
+        fill_forecast(forecast, jobs, candidates, release, reserved_at, t, slots, conflict, boundaries, start_of,
+                      end_of, est)
     return b, main_used, lane_used, release, hold, notes, requests
+
+
+def fill_forecast(fc, jobs, candidates, release, reserved_at, t, slots, conflict, boundaries, start_of, end_of, est):
+    ends = {}
+    for j in jobs:
+        if j.active:
+            fc[j.id] = (dt.datetime.fromtimestamp(j.start) if j.start else t, "run")
+            ends[j.id] = end_of(j)
+        elif j.pending and not j.held:  # no estimate now: Slurm's last one, if remembered
+            fc[j.id] = ((dt.datetime.fromtimestamp(j.start), "slurm") if j.start else
+                        (dt.datetime.fromtimestamp(est[j.id]), "slurm~") if j.id in est else (None, "slurm"))
+            ends[j.id] = end_of(j, start_of(j))
+    released = {j.id for j, _ in release}
+    for j in candidates:
+        if j.id in released:
+            fc[j.id] = (t, "jm")
+            ends[j.id] = end_of(j, t)
+    slots = list(slots)
+    horizon = t + dt.timedelta(days=15)
+    for j in candidates:
+        if j.id in fc or not j.held:
+            continue
+        if j.id in reserved_at:  # its slot is already in the profile
+            fc[j.id] = (reserved_at[j.id][0], "jm")
+            ends[j.id] = reserved_at[j.id][1]
+            continue
+        earliest = max(t, dt.datetime.fromtimestamp(j.eligible)) if j.eligible else t
+        if j.id in est:
+            earliest = max(earliest, dt.datetime.fromtimestamp(est[j.id]))
+        parents = re.findall(r"after\w*:(\d+)", j.dependency) if "(unfulfilled)" in j.dependency else []
+        if any(p not in ends or ends[p] is None for p in parents):
+            fc[j.id] = (None, "jm")
+            ends[j.id] = None
+            continue
+        for p in parents:
+            earliest = max(earliest, ends[p])
+        dur = end_of(j, t) - t
+        found = None
+        for x in sorted({earliest} | {e for _, e, _ in slots if e > earliest} | {x for x in boundaries if x > earliest}):
+            if x > horizon:
+                break
+            if conflict(x, x + dur, j.eq, slots) is None:
+                found = x
+                break
+        fc[j.id] = (found, "jm")
+        ends[j.id] = found + dur if found else None
+        if found:
+            slots.append((found, found + dur, j.eq))
 
 
 # ----------------------------------------------------------------------------------------------- actions
@@ -666,14 +721,32 @@ def cmd_status(args):
         print("\nlast cycle:\n" + open(LAST).read().rstrip())
 
 
+def fmt_start(t, x, src):
+    if src == "slurm" and x is None:
+        return "slurm N/A"
+    if x is None:
+        return f"{src} ?"
+    return f"{src} " + (f"{x:%H:%M}" if x.date() == t.date() else f"{x:%a %d %H:%M}")
+
+
 def print_list(jobs, d, state):
-    print(f"  {'state':<6}{'prio':>6} {'job':>12} {'name':<26} {'project':<15}{'eq':>5}{'limit':>7}  priority source / nodes")
+    t, fc = now(), {}
+    try:
+        decide(jobs, d, json.loads(json.dumps(state)), t, cluster_usage(), fc)
+    except Exception as e:  # the list must still print
+        print(f"  (no start forecast: {e})")
+    print(f"  {'state':<6}{'prio':>6} {'job':>12} {'name':<26} {'project':<15}{'eq':>5}{'limit':>7}  {'start':<20}"
+          "priority source / nodes")
     for j in sorted(jobs, key=lambda j: (not j.active, sort_key(j, d))):
         tag = "RUN" if j.active else ("held" if j.held else "PD") + ("" if j.id in state["managed"] else "*")
         pr, src = priority(j, d)
-        print(f"  {tag:<6}{pr:>6g} {j.id:>12} {j.name[:26]:<26} {j.project:<15}{j.eq:5.2f}{j.limit_min:>6}m  "
+        st = fmt_start(t, *fc[j.id]) if j.id in fc else "-"
+        print(f"  {tag:<6}{pr:>6g} {j.id:>12} {j.name[:26]:<26} {j.project:<15}{j.eq:5.2f}{j.limit_min:>6}m  {st:<20}"
               + (j.nodes if j.active else src))
     print("  (* = not managed: user hold or exempt; pending jobs are released from the top down)")
+    print("  (start: run = started; slurm = Slurm's estimate for a released job (slurm~ = its last one, now N/A);")
+    print("   jm = when the manager expects to release a held job, if running jobs use their full time limits;")
+    print("   Slurm may start it later)")
 
 
 def cmd_list(args):
