@@ -394,6 +394,10 @@ def decide(jobs, d, state, t, usage):
             why = f"project max_jobs {pconf['max_jobs']}"
         else:
             x = conflict(s0, e0, j.eq)
+            if x is not None and s0 > t:  # Slurm's estimate is only a bound: a released job may also stay if it fits now
+                x2 = conflict(t, end_of(j, t), j.eq)
+                if x2 is None:
+                    x, s0, e0 = None, t, end_of(j, t)
             if x is None:
                 ok = True
             elif office and j.test and x == t and lane_used + j.eq <= b["test_extra"] + eps:

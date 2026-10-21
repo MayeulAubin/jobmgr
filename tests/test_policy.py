@@ -97,4 +97,9 @@ assert rel == ["fof_redo"] * 3, (rel, [w for _, w in notes])
 g.start = 0
 b, rel, notes, _ = run([g, job("fof_redo", mins=120)], wed11, d=D7)
 assert rel == [], (rel, [w for _, w in notes])
+# a released job whose estimate collides with a higher-priority job's slot stays released if it fits from now
+g.start = (wed11 + dt.timedelta(hours=24)).timestamp()
+r = job("lulo", mins=1200, held=False); r.start = (wed11 + dt.timedelta(hours=23)).timestamp()
+b, rel, notes, _ = run([g, r], wed11, d=D7)
+assert notes == [], [w for _, w in notes]
 print("all policy checks passed")
