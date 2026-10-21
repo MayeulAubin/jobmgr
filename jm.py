@@ -315,10 +315,24 @@ def decide(jobs, d, state, t, usage):
         s = start.replace(hour=h, minute=m, second=0, microsecond=0)
         return s if s > start else s + dt.timedelta(days=1)
 
+    # Slurm's estimated starts of released jobs, remembered so that a job held because its estimate did not fit is
+    # judged at that estimate again (not from now), instead of flipping between held and released every cycle
+    est = {k: v for k, v in (state.get("est") or {}).items() if v > (t + EST_MARGIN).timestamp()}
+    for j in jobs:
+        if j.pending and not j.held and j.start:
+            if j.start > (t + EST_MARGIN).timestamp():
+                est[j.id] = j.start
+            else:
+                est.pop(j.id, None)
+    state["est"] = est
+
     def start_of(job):  # a released job that Slurm has not started yet counts from Slurm's estimated start
-        if job.pending and not job.held and job.start and job.start > (t + EST_MARGIN).timestamp():
-            return dt.datetime.fromtimestamp(job.start)
+        if job.pending and job.id in est:
+            return dt.datetime.fromtimestamp(est[job.id])
         return t
+
+    def unscheduled(job):  # released, but Slurm gives no start estimate (outside its backfill planning)
+        return job.pending and not job.held and not job.start
 
     def end_of(job, start=None):  # expected end, by time limit (or the project's stops_by, if earlier)
         if job.active and job.end:
@@ -359,7 +373,7 @@ def decide(jobs, d, state, t, usage):
 
     eps = 1e-6
     protect_all = d.get("protect_office_hours", True)
-    main_used = lane_used = 0.0
+    main_used = lane_used = unsched_used = 0.0
     per_proj, per_proj_n = {}, {}
     for j in jobs:
         if not j.active:
@@ -394,10 +408,8 @@ def decide(jobs, d, state, t, usage):
             why = f"project max_jobs {pconf['max_jobs']}"
         else:
             x = conflict(s0, e0, j.eq)
-            if x is not None and s0 > t:  # Slurm's estimate is only a bound: a released job may also stay if it fits now
-                x2 = conflict(t, end_of(j, t), j.eq)
-                if x2 is None:
-                    x, s0, e0 = None, t, end_of(j, t)
+            if unscheduled(j) and unsched_used + j.eq <= d.get("unscheduled_max", 3) + eps:
+                x, s0 = None, None  # not counted until Slurm plans it (or it starts), within `unscheduled_max`
             if x is None:
                 ok = True
             elif office and j.test and x == t and lane_used + j.eq <= b["test_extra"] + eps:
@@ -412,6 +424,8 @@ def decide(jobs, d, state, t, usage):
         if ok:
             if lane:
                 lane_used += j.eq
+            elif s0 is None:
+                unsched_used += j.eq
             else:
                 slots.append((s0, e0, j.eq))
                 if s0 <= t:

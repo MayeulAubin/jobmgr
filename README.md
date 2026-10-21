@@ -20,8 +20,13 @@ A **node equivalent (eq)** is 1 GPU for a GPU job, or else 128 CPU cores. Fracti
   released but not started yet, from Slurm's estimated start when that is more than 10 min away) to its time limit.
   A job is released only if the load stays within the budget of each moment of its run: office 3 eq, night 6/9/12.
   So a released 3-node job that Slurm will only start at 19:16 leaves the budget to jobs that end before then.
-  Caveat: if Slurm starts a job earlier than it estimated, the load can briefly exceed the budget (nothing is
-  cancelled); the manager then releases nothing until it is back within the budget.
+  If a new estimate no longer fits (a higher-priority job holds that time), the job is held again; it stays held
+  while it would not fit at that remembered estimate. Released jobs that Slurm does not plan at all (no estimate,
+  e.g. GPU jobs far down the queue) are not counted, up to `unscheduled_max` node-eq in total (default 3; 0 = count
+  them from now).
+  Caveat: if Slurm starts a job earlier than it estimated, or starts an unplanned one, the load can exceed the budget
+  (by at most `unscheduled_max` for the latter; nothing is cancelled); the manager then releases nothing more until
+  it is back within the budget.
 * `protect_office_hours` (default true): night jobs that would still run at 08:30 count against the office budget
   (false: the current regime's budget is used for the whole run). Weekends count as night, Fri 19:30 to Mon 08:30.
   A project with `stops_by: "HH:MM"` (night-only jobs that stop themselves) is judged to end at that time if earlier.

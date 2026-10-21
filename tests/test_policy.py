@@ -93,13 +93,24 @@ D7 = dict(D, jobs={"priority": {g.id: 90}})
 b, rel, notes, _ = run([g, job("lulo", mins=1200), job("fof_redo", mins=120), job("fof_redo", mins=120),
                         job("fof_redo", mins=120), job("fof_redo", mins=120)], wed11, d=D7)
 assert rel == ["fof_redo"] * 3, (rel, [w for _, w in notes])
-# the same job without a Slurm estimate (or one within 10 min) counts from now
-g.start = 0
+# the same job with an estimate within 10 min counts from now
+g.start = (wed11 + dt.timedelta(minutes=5)).timestamp()
 b, rel, notes, _ = run([g, job("fof_redo", mins=120)], wed11, d=D7)
 assert rel == [], (rel, [w for _, w in notes])
-# a released job whose estimate collides with a higher-priority job's slot stays released if it fits from now
+# without any Slurm estimate it is not counted, within unscheduled_max (default 3 eq; 0 = always counted)
+g.start = 0
+b, rel, notes, _ = run([g, job("fof_redo", mins=120)], wed11, d=D7)
+assert rel == ["fof_redo"], (rel, [w for _, w in notes])
+b, rel, notes, _ = run([g, job("fof_redo", mins=120)], wed11, d=dict(D7, unscheduled_max=0))
+assert rel == [], (rel, [w for _, w in notes])
+# a released job whose Slurm estimate collides with a higher-priority job's slot is held, and stays held at that
+# remembered estimate (no flip back to released) until it fits there
 g.start = (wed11 + dt.timedelta(hours=24)).timestamp()
 r = job("lulo", mins=1200, held=False); r.start = (wed11 + dt.timedelta(hours=23)).timestamp()
-b, rel, notes, _ = run([g, r], wed11, d=D7)
-assert notes == [], [w for _, w in notes]
+st = {"managed": {g.id: {}, r.id: {}}, "testlane": []}
+_, _, _, rel, hold, notes, _ = jm.decide([g, r], D7, st, wed11, 0.9)
+assert [j.id for j in hold] == [r.id] and st["est"][r.id] == r.start, (hold, notes)
+r.held, r.start = True, 0
+_, _, _, rel, hold, notes, _ = jm.decide([g, r], D7, st, wed11, 0.9)
+assert rel == [] and notes and notes[0][0].id == r.id, (rel, notes)
 print("all policy checks passed")
