@@ -220,12 +220,29 @@ def query_jobs(d):
     r = run(["squeue", "-u", USER, "-r", "--json"])
     if r.returncode != 0:
         raise RuntimeError(f"squeue failed: {r.stderr.strip()}")
-    jobs = []
+    jobs, het = [], {}
     for j in json.loads(r.stdout)["jobs"]:
         job = Job(j)
         if job.state in ("PENDING", "RUNNING", "CONFIGURING", "COMPLETING", "SUSPENDED"):
+            leader = num(j.get("het_job_id"))
+            if leader:                       # heterogeneous job: one entry under the leader's id, resources summed
+                het.setdefault(str(leader), []).append((num(j.get("het_job_offset")) or 0, job))
+                continue
             classify(job, d)
             jobs.append(job)
+    for leader, comps in het.items():
+        comps.sort(key=lambda c: c[0])
+        job = comps[0][1]
+        job.id = job.jobid = leader          # scontrol hold/release on the leader acts on every component
+        for _, c in comps[1:]:
+            job.eq += c.eq
+            job.cpus += c.cpus
+            job.gpus += c.gpus
+            job.nnodes += c.nnodes
+            job.nodes = ",".join(v for v in (job.nodes, c.nodes) if v)
+            job.limit_min = max(job.limit_min, c.limit_min)
+        classify(job, d)
+        jobs.append(job)
     return jobs
 
 
