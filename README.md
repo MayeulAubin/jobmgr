@@ -33,6 +33,10 @@ A **node equivalent (eq)** is 1 GPU for a GPU job, or else 128 CPU cores. Fracti
 * Within the budget, jobs are released by priority (see below), ties by submit time. The first job blocked by the
   budget gets a reserved slot at its earliest fitting time; smaller jobs fill around it only if they never delay it
   (backfill), so a 3-node job is not starved by single-node jobs.
+* Among released jobs Slurm, not the manager, picks which starts first, by its own priority (job age here). So a
+  released job is held again while a higher-priority released job of the same kind (GPU / CPU nodes) still waits,
+  unless Slurm already ranks it lower or it ends before that job's estimated start. Jobs released in the same cycle
+  have no Slurm priority yet: the manager rechecks 2 min later.
 * A job waiting on a dependency or a `--begin` time stays held until that wait is over. It is then released
   like any other job.
 

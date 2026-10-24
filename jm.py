@@ -183,6 +183,9 @@ class Job:
         self.cpus = int(t.get("cpu", num(j.get("cpus")) or 1))
         self.nnodes = int(t.get("node", num(j.get("node_count")) or 1))
         self.eq = float(self.gpus) if self.gpus else self.cpus / 128.0
+        self.slurm_prio = num(j.get("priority")) or 0  # 0 while held
+        # resource kinds it competes for: GPU nodes, CPU nodes (a GPU+CPU heterogeneous job wants both)
+        self.kinds = ({"gpu"} if self.gpus else set()) | ({"cpu"} if not self.gpus or self.cpus >= 128 else set())
         self.project = "other"
         self.exempt = False
         self.test = False
@@ -409,6 +412,19 @@ def decide(jobs, d, state, t, usage, forecast=None):
     candidates = [j for j in jobs if j.pending and j.id in managed and not j.exempt]
     candidates.sort(key=lambda j: sort_key(j, d))
     release, hold, requests, notes = [], [], [], []
+    # Slurm, not jm, picks which released job starts first (by its own priority, i.e. age here), so a lower-priority
+    # released job could take the nodes a higher-priority released job waits for. `waiting` = released earlier, not
+    # started; `fresh` = released in this cycle (no Slurm priority yet: re-judged at a recheck 2 min later).
+    waiting, fresh = [], []
+
+    def overtakes(lo, hi):  # could Slurm start `lo` ahead of the waiting `hi`?
+        if not lo.kinds & hi.kinds:
+            return False
+        if not lo.held and lo.slurm_prio and hi.slurm_prio and lo.slurm_prio < hi.slurm_prio:
+            return False  # Slurm already ranks it behind (and backfills it only where it does not delay `hi`)
+        if hi.id in est and t + dt.timedelta(minutes=lo.limit_min or 60 * 24 * 7) <= dt.datetime.fromtimestamp(est[hi.id]):
+            return False  # ends before `hi`'s planned start
+        return True
     reserved, reserved_at = False, {}  # EASY backfill: the first job blocked by the budget gets a reserved slot in the profile
     for j in candidates:
         pconf = projects.get(j.project) or {}
@@ -430,7 +446,10 @@ def decide(jobs, d, state, t, usage, forecast=None):
             x = conflict(s0, e0, j.eq)
             if unscheduled(j) and unsched_used + j.eq <= d.get("unscheduled_max", 3) + eps:
                 x, s0 = None, None  # not counted until Slurm plans it (or it starts), within `unscheduled_max`
-            if x is None:
+            ahead = next((h for h in waiting if overtakes(j, h)), None)
+            if ahead:
+                why = f"waits behind released higher-priority {ahead.id} {ahead.name}"
+            elif x is None:
                 ok = True
             elif office and j.test and x == t and lane_used + j.eq <= b["test_extra"] + eps:
                 if approved(j, d, t):
@@ -450,6 +469,10 @@ def decide(jobs, d, state, t, usage, forecast=None):
                 slots.append((s0, e0, j.eq))
                 if s0 <= t:
                     main_used += j.eq
+            if not lane:
+                if any(j.kinds & h.kinds for h in fresh):
+                    state["recheck_at"] = (t + dt.timedelta(minutes=2)).timestamp()
+                (fresh if j.held else waiting).append(j)
             per_proj[j.project] = per_proj.get(j.project, 0.0) + j.eq
             per_proj_n[j.project] = per_proj_n.get(j.project, 0) + 1
             if j.held:
@@ -659,6 +682,9 @@ def daemon():
                 reasons.append("directives")
             if last_regime is not None and regime != last_regime:
                 reasons.append(f"-> {regime}")
+            if state.get("recheck_at") and time.time() >= state["recheck_at"]:
+                reasons.append("recheck")
+                state.pop("recheck_at")
             if reasons:
                 lines = cycle(d, state, t, jobs, apply=True, why=", ".join(reasons))
                 with open(LAST, "w") as f:

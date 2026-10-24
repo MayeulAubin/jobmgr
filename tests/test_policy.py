@@ -97,12 +97,31 @@ assert rel == ["fof_redo"] * 3, (rel, [w for _, w in notes])
 g.start = (wed11 + dt.timedelta(minutes=5)).timestamp()
 b, rel, notes, _ = run([g, job("fof_redo", mins=120)], wed11, d=D7)
 assert rel == [], (rel, [w for _, w in notes])
-# without any Slurm estimate it is not counted, within unscheduled_max (default 3 eq; 0 = always counted)
+# without any Slurm estimate it is not counted, within unscheduled_max (default 3 eq; 0 = always counted); a GPU job
+# fills that room, while a CPU job would compete with the waiting g for nodes
 g.start = 0
-b, rel, notes, _ = run([g, job("fof_redo", mins=120)], wed11, d=D7)
+b, rel, notes, _ = run([g, job("fof_redo", eq=0.25, gpus=1, mins=120)], wed11, d=D7)
 assert rel == ["fof_redo"], (rel, [w for _, w in notes])
-b, rel, notes, _ = run([g, job("fof_redo", mins=120)], wed11, d=dict(D7, unscheduled_max=0))
+b, rel, notes, _ = run([g, job("fof_redo", eq=0.25, gpus=1, mins=120)], wed11, d=dict(D7, unscheduled_max=0))
 assert rel == [], (rel, [w for _, w in notes])
+b, rel, notes, _ = run([g, job("fof_redo", mins=120)], wed11, d=D7)
+assert rel == [] and "waits behind" in notes[0][1], (rel, notes)
+# Slurm starts released jobs by its own priority (age): a released lower-priority job that Slurm ranks above a
+# waiting higher-priority one is held again (23 Oct: fof_redo 1571 started before lulo 1561); one it ranks below stays
+fri23 = dt.datetime(2026, 10, 23, 23, 0)
+hi = job("lulo", mins=720, held=False); hi.slurm_prio = 1561
+lo = job("fof_redo", mins=120, held=False); lo.slurm_prio = 1571
+D8 = dict(D, jobs={"priority": {hi.id: 65}})
+_, _, _, rel, hold, notes, _ = jm.decide([hi, lo], D8, {"managed": {hi.id: {}, lo.id: {}}, "testlane": []}, fri23, 0.9)
+assert [j.id for j in hold] == [lo.id], (hold, notes)
+lo.slurm_prio = 1550
+_, _, _, rel, hold, notes, _ = jm.decide([hi, lo], D8, {"managed": {hi.id: {}, lo.id: {}}, "testlane": []}, fri23, 0.9)
+assert hold == [], (hold, notes)
+# jobs released together (no Slurm priority yet) all go, with a recheck 2 min later to catch an inversion
+hi = job("lulo", mins=720); lo = job("fof_redo", mins=120)
+st = {"managed": {hi.id: {}, lo.id: {}}, "testlane": []}
+_, _, _, rel, hold, notes, _ = jm.decide([hi, lo], dict(D, jobs={"priority": {hi.id: 65}}), st, fri23, 0.9)
+assert [j.id for j, _ in rel] == [hi.id, lo.id] and st.get("recheck_at"), (rel, notes)
 # a released job whose Slurm estimate collides with a higher-priority job's slot is held, and stays held at that
 # remembered estimate (no flip back to released) until it fits there
 g.start = (wed11 + dt.timedelta(hours=24)).timestamp()
@@ -113,4 +132,15 @@ assert [j.id for j in hold] == [r.id] and st["est"][r.id] == r.start, (hold, not
 r.held, r.start = True, 0
 _, _, _, rel, hold, notes, _ = jm.decide([g, r], D7, st, wed11, 0.9)
 assert rel == [] and notes and notes[0][0].id == r.id, (rel, notes)
+# a lower job released earlier is re-judged once a higher one is released next to it
+hi = job("ref12", eq=3, mins=675); lo = job("lulo", mins=1440, held=False); lo.slurm_prio = 1559
+st = {"managed": {hi.id: {}, lo.id: {}}, "testlane": []}
+_, _, _, rel, hold, notes, _ = jm.decide([hi, lo], dict(D, jobs={"priority": {hi.id: 72}}), st, fri23, 0.9)
+assert [j.id for j, _ in rel] == [hi.id] and hold == [] and st.get("recheck_at"), (rel, hold, notes)
+hi.held, hi.slurm_prio = False, 1561
+_, _, _, rel, hold, notes, _ = jm.decide([hi, lo], dict(D, jobs={"priority": {hi.id: 72}}), st, fri23, 0.9)
+assert hold == [], (hold, notes)  # Slurm ranks the gadget first: nothing to do
+hi.slurm_prio = 1550
+_, _, _, rel, hold, notes, _ = jm.decide([hi, lo], dict(D, jobs={"priority": {hi.id: 72}}), st, fri23, 0.9)
+assert [j.id for j in hold] == [lo.id], (hold, notes)
 print("all policy checks passed")
