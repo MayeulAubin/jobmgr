@@ -795,7 +795,11 @@ def print_list(jobs, d, state):
 def cmd_list(args):
     with directives_lock():
         d = load_directives()
-    print_list(query_jobs(d), d, load_state())
+    jobs = query_jobs(d)
+    print_list(jobs, d, load_state())
+    b = budget(now(), d, cluster_usage())
+    used = sum(j.eq for j in jobs if j.active)
+    print(f"  total node usage: {used:.2f} node-eq running of {b['main']} budget ({b['regime']})")
 
 
 def live_ids():
