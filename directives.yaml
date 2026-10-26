@@ -18,6 +18,7 @@ limits:
   night_below_75: 9
   night_below_50: 12
 test_max_minutes: 60
+unscheduled_max: 3
 protect_office_hours: true
 default_priority: 50
 projects:
@@ -32,6 +33,7 @@ projects:
   fof_redo:
     match:
       name: ^fofredo_
+    paused: true
   ref12_gadget:
     match:
       name: ^ref_gadget_12
