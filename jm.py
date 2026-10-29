@@ -483,7 +483,9 @@ def decide(jobs, d, state, t, usage, forecast=None):
         # first job blocked only by the budget: reserve its earliest fitting slot, so smaller jobs fill around it
         if not reserved and why.startswith("budget full") and j.eq <= max(cap(x) for x in [t] + boundaries) + eps:
             dur = e0 - s0
-            for x in sorted({t} | {e for _, e, _ in slots if e > t} | set(boundaries)):
+            # not before the start it is judged at (a held job's remembered Slurm estimate), or the slot is a phantom
+            # that blocks smaller jobs while the job itself is never released there
+            for x in sorted({s0} | {e for _, e, _ in slots if e > s0} | {y for y in boundaries if y > s0}):
                 if conflict(x, x + dur, j.eq) is None:
                     slots.append((x, x + dur, j.eq))
                     reserved_at[j.id] = (x, x + dur)
