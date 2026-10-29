@@ -244,6 +244,8 @@ def query_jobs(d):
             job.nnodes += c.nnodes
             job.nodes = ",".join(v for v in (job.nodes, c.nodes) if v)
             job.limit_min = max(job.limit_min, c.limit_min)
+            if job.pending and job.start and c.start:
+                job.start = max(job.start, c.start)  # it starts when its last component can
         classify(job, d)
         jobs.append(job)
     return jobs
@@ -418,8 +420,8 @@ def decide(jobs, d, state, t, usage, forecast=None):
     waiting, fresh = [], []
 
     def overtakes(lo, hi):  # could Slurm start `lo` ahead of the waiting `hi`?
-        if not lo.kinds & hi.kinds:
-            return False
+        if not lo.kinds & hi.kinds or priority(lo, d)[0] >= priority(hi, d)[0]:
+            return False  # other resources, or not lower jm priority: start order does not matter
         if not lo.held and lo.slurm_prio and hi.slurm_prio and lo.slurm_prio < hi.slurm_prio:
             return False  # Slurm already ranks it behind (and backfills it only where it does not delay `hi`)
         if hi.id in est and t + dt.timedelta(minutes=lo.limit_min or 60 * 24 * 7) <= dt.datetime.fromtimestamp(est[hi.id]):
