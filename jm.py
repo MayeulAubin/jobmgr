@@ -547,14 +547,17 @@ def fill_forecast(fc, jobs, candidates, release, reserved_at, t, slots, conflict
 
 # ----------------------------------------------------------------------------------------------- actions
 def scontrol(action, ids):
-    ids = list(ids)
+    """Returns {id: error} for the jobs the action failed on."""
+    ids, failed = list(ids), {}
     for k in range(0, len(ids), 200):
         r = run(["scontrol", action] + ids[k:k + 200])
         if r.returncode != 0:  # fall back to one by one so a vanished job does not block the others
             for i in ids[k:k + 200]:
                 r1 = run(["scontrol", action, i])
                 if r1.returncode != 0:
-                    log(f"scontrol {action} {i} failed: {r1.stderr.strip()}")
+                    failed[i] = r1.stderr.strip()
+                    log(f"scontrol {action} {i} failed: {failed[i]}")
+    return failed
 
 
 def notify(d, subject, body):
@@ -614,14 +617,26 @@ def sweep(d, state, t, apply=True):
 
 def cycle(d, state, t, jobs, apply=True, why=""):
     usage = cluster_usage()
+    # jobs we cannot release (e.g. an admin hold) are left out of the budget, so they neither count nor block others
+    stuck = state.setdefault("unreleasable", {})
+    for k in list(stuck):
+        if k not in {j.id for j in jobs}:
+            del stuck[k]
+    jobs = [j for j in jobs if j.id not in stuck]
     b, main_used, lane_used, release, hold, notes, requests = decide(jobs, d, state, t, usage)
     lines = [f"{t:%Y-%m-%d %H:%M:%S} cycle ({why}) regime={b['regime']} usage={usage:.0%} main={main_used:.2f}/{b['main']}"
              + (f" test-lane={lane_used:.2f}/{b['test_extra']}" if b["test_extra"] else "")]
     if apply:
         if hold:
             scontrol("hold", [j.id for j in hold])
-        if release:
-            scontrol("release", [j.id for j, _ in release])
+        failed = scontrol("release", [j.id for j, _ in release]) if release else {}
+        if failed:
+            notify(d, f"jm: {len(failed)} job(s) cannot be released, now ignored",
+                   "\n".join(f"  {k}: {e}" for k, e in failed.items())
+                   + "\nRelease or cancel them by hand; jm skips them while they stay in the queue.")
+            for k, e in failed.items():
+                stuck[k] = {"since": t.isoformat(timespec="seconds"), "error": e}
+            release = [(j, lane) for j, lane in release if j.id not in failed]
         for j, lane in release:
             if lane:
                 state["testlane"].append(j.id)
@@ -775,13 +790,16 @@ def fmt_start(t, x, src):
 def print_list(jobs, d, state):
     t, fc = now(), {}
     try:
-        decide(jobs, d, json.loads(json.dumps(state)), t, cluster_usage(), fc)
+        stuck = state.get("unreleasable", {})
+        decide([j for j in jobs if j.id not in stuck], d, json.loads(json.dumps(state)), t, cluster_usage(), fc)
     except Exception as e:  # the list must still print
         print(f"  (no start forecast: {e})")
     print(f"  {'state':<6}{'prio':>6} {'job':>12} {'name':<26} {'project':<15}{'eq':>5}{'limit':>7}  {'start':<20}"
           "priority source / nodes")
     for j in sorted(jobs, key=lambda j: (not j.active, sort_key(j, d))):
         tag = "RUN" if j.active else ("held" if j.held else "PD") + ("" if j.id in state["managed"] else "*")
+        if j.id in state.get("unreleasable", {}):
+            tag = "stuck"
         pr, src = priority(j, d)
         st = fmt_start(t, *fc[j.id]) if j.id in fc else "-"
         print(f"  {tag:<6}{pr:>6g} {j.id:>12} {j.name[:26]:<26} {j.project:<15}{j.eq:5.2f}{j.limit_min:>6}m  {st:<20}"
