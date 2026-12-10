@@ -321,7 +321,7 @@ def cycle(cfg, dry=False):
         purge(st, now, cfg)
         if not dry:
             save(st)
-    return acts, notes
+    return acts, notes, st['snap']
 
 
 def sh(cmd, timeout=900):
@@ -386,7 +386,7 @@ def cmd_daemon(argv):
     while True:
         cfg = config()
         try:
-            _, notes = cycle(cfg)
+            _, notes, _ = cycle(cfg)
             fails = 0
             for n in notes:
                 mail(cfg, *n)
@@ -426,10 +426,12 @@ def cmd_stop(argv):
 
 
 def cmd_cycle(argv):
-    acts, notes = cycle(config(), dry='--dry-run' in argv)
+    acts, notes, snap = cycle(config(), dry='--dry-run' in argv)
     for n in notes:
         log(f'note: {n[0]}: {n[1][:300]}')
     log(f'{len(acts)} actions')
+    if '--dry-run' in argv:
+        print(render(dict(home=str(HOME), host=os.uname().nodename, now=time.time(), daemon=None, snap=snap)))
     return 0
 
 

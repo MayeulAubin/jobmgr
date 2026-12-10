@@ -240,4 +240,4 @@ def snapshot(st, tasks, now, cfg, limits):
         d['limit'] = limits.get(q)
     return dict(time=now, window=win, next=bounds[0] if bounds else None, qos=dict(qos), classes=cls,
                 groups={g: dict(c) for g, c in grp.items()},
-                group_prio={g: d.get('prio', 0) for g, d in st['groups'].items()})
+                group_prio={g: max(prio(j, st['groups']) for j in st['jobs'].values() if j['group'] == g) for g in grp})
