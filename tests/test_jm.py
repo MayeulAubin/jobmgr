@@ -197,6 +197,15 @@ class Scheduling(unittest.TestCase):
         self.assertEqual([j['id'] for j in ev], ['0'])        # 10 -> 9 = (1 - hand_room) * 10
 
 
+    def test_evict_adopted(self):
+        """A --now job may evict a captured job only if jm can resubmit it (adopted with sbatch args and cwd)."""
+        bare = job(1, 'slurm', sid='1', captured=True, prio=1)
+        adopted = job(2, 'slurm', sid='2', captured=True, prio=1, args=['x.sbatch'], cwd='/tmp')
+        st, tasks = st_of(bare, adopted), [task('1'), task('2')]
+        self.assertEqual([j['id'] for j in sched.evictable(st, tasks, 'gpu', {}, below=85)], ['2'])
+        self.assertEqual(sched.evictable(st, tasks, 'gpu', {}, below=1), [])     # never at or above its priority
+
+
     def test_capture_all(self):
         """Forced capture adopts every hand job of a known class, below the threshold too; --pin never holds."""
         now = ts(0, 12)

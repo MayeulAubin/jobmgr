@@ -174,10 +174,12 @@ def capture(st, tasks, cfg, limits, now, force=False, match=None, pin=False, hol
 
 def evictable(st, tasks, qos, groups, below=INF):
     """jm jobs of `qos` that are wholly pending in Slurm and can go back to the jm queue: lowest priority first.
-    Not: captured jobs (jm cannot resubmit them), --now jobs (the caller holds their Slurm id), pinned jobs."""
+    Not: captured jobs without sbatch args (jm cannot resubmit them; adopted ones with args can go), --now jobs (the
+    caller holds their Slurm id), pinned jobs."""
     bm = by_master(tasks)
     out = [j for j in st['jobs'].values()
-           if j['state'] == 'slurm' and j['qos'] == qos and not j.get('pinned') and not j.get('captured')
+           if j['state'] == 'slurm' and j['qos'] == qos and not j.get('pinned')
+           and not (j.get('captured') and not (j.get('args') and j.get('cwd')))
            and not j.get('fixed') and prio(j, groups) < below and bm.get(j['slurm_id'])
            and all(t['state'] == 'PENDING' for t in bm[j['slurm_id']])]
     return sorted(out, key=lambda j: (prio(j, groups), -j['seq']))
