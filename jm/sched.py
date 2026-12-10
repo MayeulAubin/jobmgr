@@ -5,9 +5,10 @@ Two budgets:
     (1 - hand_room - now_reserve) of it; `jm submit --now` may use up to (1 - hand_room); hand-submitted jobs count.
     At capture_at of the limit, hand-submitted jobs are captured (become jm jobs, top priority) and jm evicts its own
     lowest-priority pending jobs back to its queue until the total is back to (1 - hand_room).
-  * running cap, per class (gpu, htc...) and window (day, night, weekend), counting jm jobs only. A job is started
+  * running cap, per class (e.g. gpu, cpu) and window (day, night, weekend), counting jm jobs only. A job is started
     only if the cap holds now AND at every later window change before its time limit ends (no overflow at 05:00).
-Units: a class counts jobs, or GPUs ("count": "gpus"); array tasks count one each.
+Units: a class counts jobs ("count": "jobs", default), GPUs ("gpus") or node equivalents ("nodes": a job weighs the
+largest of its CPU, GPU and memory shares of the class's "node"); every array task counts.
 Backfill: the queue is walked in priority order and every job that fits starts, not just the head. A jm job pending in
 Slurm for more than stall_after_min (waiting for resources) is "stalled": it stops counting against the cap now, its
 group gets no new submission while it waits, and only max_stalled_frac of the cap (at least one job per class) stays
@@ -28,20 +29,23 @@ RUN = ('RUNNING', 'COMPLETING', 'CONFIGURING', 'SUSPENDED', 'STOPPED')
 IDLE = ('Dependency', 'DependencyNeverSatisfied', 'BeginTime', 'JobArrayTaskLimit', 'JobHeldUser', 'JobHeldAdmin')
 
 
-def window(t: dt.datetime, night):
-    """'weekend' (Sat 00:00 -> Mon night end), 'night' (night start -> night end) or 'day'."""
+def window(t: dt.datetime, night, weekend=None):
+    """'weekend', 'night' or 'day'. night = [start hour, end hour]; weekend = [[weekday, hour], [weekday, hour]]
+    (Monday = 0), default Friday night start -> Monday night end."""
     s, e = night
-    if t.weekday() >= 5 or (t.weekday() == 0 and t.hour < e):
+    (d0, h0), (d1, h1) = weekend or ((4, s), (0, e))
+    x, a, b = t.weekday() * 24 + t.hour, d0 * 24 + h0, d1 * 24 + h1
+    if (a <= x < b) if a < b else (x >= a or x < b):
         return 'weekend'
     return 'night' if (t.hour >= s or t.hour < e) else 'day'
 
 
-def boundaries(now: dt.datetime, night, hours=24 * 14):
+def boundaries(now: dt.datetime, night, weekend=None, hours=24 * 14):
     """[(timestamp, window)] of the window changes in the next `hours` (windows change on whole hours)."""
-    t, w, out = now.replace(minute=0, second=0, microsecond=0), window(now, night), []
+    t, w, out = now.replace(minute=0, second=0, microsecond=0), window(now, night, weekend), []
     for _ in range(hours):
         t += dt.timedelta(hours=1)
-        w2 = window(t, night)
+        w2 = window(t, night, weekend)
         if w2 != w:
             out.append((t.timestamp(), w2)); w = w2
     return out
@@ -88,9 +92,16 @@ def classify(partition, cfg):
     return None
 
 
-def weight(cls, gpus, cfg):
-    """Units of one task in its class: GPUs for a class with "count": "gpus", else 1."""
-    return max(1, gpus) if cfg['classes'].get(cls, {}).get('count') == 'gpus' else 1
+def weight(cls, res, cfg):
+    """Units of one job / array task in its class (res: slurm.resources() or a squeue task)."""
+    c = cfg['classes'].get(cls, {})
+    if c.get('count') == 'gpus':
+        return max(1, res['gpus'] * res['nodes'])
+    if c.get('count') == 'nodes':
+        n = c['node']
+        shares = [res['cpus'] / n['cpus'], res['mem_gb'] / n.get('mem_gb', INF), res['gpus'] / n.get('gpus', INF)]
+        return round(max(shares[0], res['nodes'] * max(shares[1:])), 3) or 1
+    return 1
 
 
 def prio(j, groups):
@@ -131,10 +142,10 @@ def capture(st, tasks, cfg, limits, now):
             continue
         st['seq'] += 1
         jid = str(st['seq'])
-        w = weight(cls, ts[0]['gpus'], cfg)
+        w = weight(cls, ts[0], cfg)
         st['jobs'][jid] = dict(id=jid, seq=st['seq'], group='captured', name=ts[0]['name'], state='slurm',
                                slurm_id=sid, cls=cls, qos=q, n=len(ts), w=w, run_units=len(ts) * w,
-                               time=ts[0]['limit'], part=ts[0]['partition'],
+                               time=ts[0]['limit'], part=ts[0]['partition'], gpus=ts[0]['gpus'],
                                prio=cfg['capture_prio'], captured=True, since=now, submitted=now)
         new.append(jid)
     return new
@@ -173,8 +184,7 @@ def overflow_evictions(st, tasks, cfg, limits):
 def schedule(st, tasks, now, cfg, limits):
     """[(action, jm id)] with action in hold / release / requeue / submit, in order."""
     nowd = dt.datetime.fromtimestamp(now)
-    night = cfg['night']
-    win, bounds = window(nowd, night), boundaries(nowd, night)
+    win, bounds = window(nowd, cfg['night'], cfg['weekend']), boundaries(nowd, cfg['night'], cfg['weekend'])
     proj = {c: Proj(cfg['limits'].get(c), win, bounds) for c in cfg['classes']}
     groups, jobs, bm = st['groups'], st['jobs'], by_master(tasks)
     total = Counter(t['qos'] for t in tasks)
@@ -239,7 +249,7 @@ def schedule(st, tasks, now, cfg, limits):
 def snapshot(st, tasks, now, cfg, limits):
     """What `jm status` shows: budgets per QOS, caps and use per class, job counts per group."""
     nowd = dt.datetime.fromtimestamp(now)
-    win, bounds = window(nowd, cfg['night']), boundaries(nowd, cfg['night'])
+    win, bounds = window(nowd, cfg['night'], cfg['weekend']), boundaries(nowd, cfg['night'], cfg['weekend'])
     jm_sids = {j['slurm_id']: j for j in st['jobs'].values() if j['state'] == 'slurm'}
     qos = defaultdict(lambda: {'total': 0, 'hand': 0})
     cls = {c: {'running': 0, 'pending': 0, 'held': 0, 'cap': cfg['limits'].get(c, {}).get(win)} for c in cfg['classes']}
@@ -263,6 +273,9 @@ def snapshot(st, tasks, now, cfg, limits):
             grp[j['group']][j['state']] += j.get('n', 1)
     for q, d in qos.items():
         d['limit'] = limits.get(q)
+    for v in cls.values():
+        for k in ('running', 'pending', 'held'):
+            v[k] = round(v[k], 2)
     return dict(time=now, window=win, next=bounds[0] if bounds else None, qos=dict(qos), classes=cls,
                 groups={g: dict(c) for g, c in grp.items()},
                 jobs={i: dict(running=v['running'], pending=v['pending'], held=v['held'],

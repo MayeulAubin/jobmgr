@@ -27,7 +27,7 @@ elif cmd == 'squeue':
         for i, (s, r) in j['tasks'].items():
             tid = jid if i == 'None' else f'{jid}_{i}'
             print('|'.join([tid, jid, j['name'], j['part'], j['qos'], s, r if s == 'PENDING' else 'None',
-                            j['time'], 'N/A', j.get('gres', 'N/A'), '/x/' + j['name']]))
+                            j['time'], 'N/A', j.get('gres', 'N/A'), '1', '1G', '1', '/x/' + j['name']]))
 elif cmd == 'scontrol':
     for t in db['jobs'][args[1]]['tasks'].values():
         if t[0] == 'PENDING':

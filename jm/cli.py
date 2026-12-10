@@ -23,10 +23,10 @@ from . import sched, slurm
 HOME = Path(os.environ.get('JM_HOME', '~/.jm')).expanduser()
 DEFAULTS = {
     'period': 60,                  # s between scheduling cycles
-    'night': [20, 5],              # night window hours; weekend = Sat 00:00 -> Mon night end
+    'night': [20, 7],              # night = [start hour, end hour]
+    'weekend': None,               # [[weekday, hour], [weekday, hour]], Monday = 0; default Fri night -> Mon morning
     'limits': {},                  # running caps of jm jobs: {class: {day: n, night: n, weekend: n}}, absent = no cap
-    'classes': {'gpu': {'partitions': ['gpu_v100', 'gpu_h100'], 'qos': 'gpu', 'count': 'gpus'},
-                'htc': {'partitions': ['htc', 'htc_highmem'], 'qos': 'normal'}},
+    'classes': {},                 # {class: {partitions: [...], qos: ..., count: jobs|gpus|nodes, node: {...}}}
     'submit_limits': {},           # override of sacctmgr MaxSubmitPU per QOS
     'hand_room': 0.10,             # fraction of each submit limit left to hand-submitted jobs
     'now_reserve': 0.05,           # further fraction kept free from queue feeding for `submit --now`
@@ -45,8 +45,8 @@ DEFAULTS = {
     'mail': False,                 # mails (restarts, captures, failures, daily status) are opt-in
     'mail_to': '',
     'keep_done_days': 7,
-    'daemon': {'partition': 'htc_daemon', 'qos': 'daemon', 'account': '', 'time': '12-00:00:00', 'mem': '2G',
-               'max_runtime_h': 280},
+    'daemon': {'partition': '', 'qos': '', 'account': '', 'time': '1-00:00:00', 'mem': '1G',
+               'max_runtime_h': 23},  # resubmits itself (afterany) after max_runtime_h
     'watches': [],
 }
 USER = getpass.getuser()
@@ -128,12 +128,13 @@ def new_jobs(st, cfg, args, cwd, group=None, prio=None, after=(), retries=None, 
     qos = spec.get('qos') or cfg['classes'].get(cls, {}).get('qos', 'normal')
     name = spec.get('job-name') or (Path(slurm.split_args(args)[1][0]).name if slurm.split_args(args)[1] else 'wrap')
     t = slurm.parse_time(spec['time']) if spec.get('time') else cfg['default_time_min']
-    w = sched.weight(cls, slurm.gpus(spec), cfg)
+    res = slurm.resources(spec)
+    w = sched.weight(cls, res, cfg)
     arrays = [None]
     if spec.get('array'):
         arrays = [spec['array']]
         if chunk:
-            caps = [v // w for v in cfg['limits'].get(cls, {}).values()]
+            caps = [int(v / w) for v in cfg['limits'].get(cls, {}).values()]
             arrays = slurm.split_array(spec['array'], max(1, min([cfg['array_chunk']] + caps)))
     env = save_env()
     out = []
@@ -143,7 +144,7 @@ def new_jobs(st, cfg, args, cwd, group=None, prio=None, after=(), retries=None, 
         n = len(slurm.array_ids(a)) if a else 1
         thr = slurm.array_throttle(a) if a else None
         st['jobs'][jid] = dict(id=jid, seq=st['seq'], group=group or name, name=name, state='queued', slurm_id=None,
-                               cls=cls, part=spec.get('partition', ''), qos=qos, n=n, w=w,
+                               cls=cls, part=spec.get('partition', ''), qos=qos, n=n, w=w, gpus=res['gpus'],
                                run_units=min(n, thr or n) * w, time=t, prio=prio,
                                after=list(after), retries=cfg['retries'] if retries is None else retries,
                                args=list(args), array=a if len(arrays) > 1 else None, cwd=cwd, env=env,
@@ -345,7 +346,7 @@ def sh(cmd, timeout=900):
 
 
 def run_watches(cfg, tasks):
-    """Watchdog of long chains. Each watch: name, jobs (substring of job name or command path: alive if one is
+    """Watches of long job chains. Each watch: name, jobs (substring of job name or command path: alive if one is
     queued), done / stop (commands, exit 0 = complete / stopped), key (command printing the current chain step),
     restart (command), max_restarts (default 3). Dead twice in a row -> restart, at most max_restarts per key."""
     try:
@@ -388,9 +389,10 @@ def run_watches(cfg, tasks):
 def start_daemon(cfg, after=None):
     d = cfg['daemon']
     exe = f'{sys.executable} {Path(sys.argv[0]).resolve()} daemon'
-    args = ['sbatch', '--parsable', '-J', 'jm_daemon', '-p', d['partition'], '--qos', d['qos'], '-c', '1',
-            '--mem', d['mem'], '-t', d['time'], '-o', str(HOME / 'daemon_%j.out'), f'--export=ALL,JM_HOME={HOME}']
-    args += ['-A', d['account']] if d['account'] else []
+    args = ['sbatch', '--parsable', '-J', 'jm_daemon', '-c', '1', '--mem', d['mem'], '-t', d['time'],
+            '-o', str(HOME / 'daemon_%j.out'), f'--export=ALL,JM_HOME={HOME}']
+    for opt, k in (('-p', 'partition'), ('--qos', 'qos'), ('-A', 'account')):
+        args += [opt, d[k]] if d[k] else []
     args += [f'--dependency=afterany:{after}'] if after else []
     return slurm.run(args + ['--wrap', f'exec {exe}']).stdout.strip()
 
@@ -501,7 +503,7 @@ def cmd_ls(argv):
 
 def status_data():
     st, now = load(), time.time()
-    keep = ('id', 'group', 'name', 'state', 'slurm_id', 'n', 'w', 'cls', 'part', 'time', 'held', 'pinned', 'captured',
+    keep = ('id', 'group', 'name', 'state', 'slurm_id', 'n', 'w', 'gpus', 'cls', 'part', 'time', 'held', 'pinned', 'captured',
             'submitted', 'queued', 'ended', 'not_before', 'after', 'error', 'slurm_states')
     jobs = [dict({k: j.get(k) for k in keep}, prio=sched.prio(j, st['groups'])) for j in st['jobs'].values()
             if j['state'] in ('queued', 'slurm') or now - (j.get('ended') or 0) < 86400]
@@ -540,7 +542,8 @@ def job_rows(d):
             info = j.get('error') or ' '.join(j.get('slurm_states') or [])
         rows.append(dict(order=0 if j['state'] == 'slurm' else 2, id=j['id'], group=j['group'], name=j['name'],
                          st=stt + mark, slurm=j.get('slurm_id') or '', prio=f'{j["prio"]:g}', R=v.get('running', ''),
-                         P=v.get('pending', ''), H=v.get('held', ''), tasks=j['n'], gpu=j.get('w') or '',
+                         P=v.get('pending', ''), H=v.get('held', ''), tasks=j['n'], gpu=j.get('gpus') or '',
+                         unit=f'{j.get("w") or 1:g}',
                          part=j.get('part') or '', limit=mins(j['time']),
                          age=ago(now, j.get('ended') if j['state'] != 'slurm' else j.get('submitted')), info=info))
     for g, q in queued.items():
@@ -549,7 +552,7 @@ def job_rows(d):
         info += [f'after {",".join(q["after"])}'] if q.get('after') else []
         rows.append(dict(order=1, id=f'{ids[0]}' + (f'..{ids[-1]}' if len(ids) > 1 else ''), group=g, name=q['name'],
                          st='QUEUED', slurm=f'{len(ids)} jobs', prio=f'{q["prio"]:g}', R='', P='', H='', tasks=q['n'],
-                         gpu=q.get('w') or '', part=q.get('part') or '', limit=mins(q['time']),
+                         gpu=q.get('gpus') or '', unit=f'{q.get("w") or 1:g}', part=q.get('part') or '', limit=mins(q['time']),
                          age=ago(now, q.get('queued')), info=' '.join(info)))
     return sorted(rows, key=lambda r: (r['order'], -float(r['prio']), r['group'], str(r['id'])))
 
@@ -557,8 +560,8 @@ def job_rows(d):
 # (key, header, drop rank: higher is dropped first when too wide, 0 never; flexible width)
 COLS = [('id', 'ID', 0, False), ('group', 'GROUP', 0, True), ('name', 'NAME', 3, True), ('st', 'STATE', 0, False),
         ('slurm', 'SLURM', 5, False), ('prio', 'PRIO', 0, False), ('R', 'R', 0, False), ('P', 'P', 0, False),
-        ('H', 'H', 4, False), ('tasks', 'TASKS', 6, False), ('gpu', 'GPU', 7, False), ('part', 'PARTITION', 9, False),
-        ('limit', 'LIMIT', 8, False), ('age', 'AGE', 2, False), ('info', 'INFO', 1, True)]
+        ('H', 'H', 4, False), ('tasks', 'TASKS', 6, False), ('gpu', 'GPU', 8, False), ('unit', 'UNIT', 7, False),
+        ('part', 'PARTITION', 10, False), ('limit', 'LIMIT', 9, False), ('age', 'AGE', 2, False), ('info', 'INFO', 1, True)]
 
 
 def table(rows, width):
@@ -595,7 +598,7 @@ def render(d, width=120, height=None):
         out.append('submit budget: ' + ', '.join(
             f'{q} {v["total"]}/{v["limit"] or "-"} (hand {v["hand"]})' for q, v in sorted(s['qos'].items())))
         out.append('running caps: ' + ', '.join(
-            f'{c} {v["running"]}/{v["cap"] if v["cap"] is not None else "-"} (pend {v["pending"]}, held {v["held"]})'
+            f'{c} {v["running"]:g}/{v["cap"] if v["cap"] is not None else "-"} (pend {v["pending"]:g}, held {v["held"]:g})'
             for c, v in s['classes'].items()))
     rows = job_rows(d)
     if rows:
@@ -604,7 +607,7 @@ def render(d, width=120, height=None):
             keep = max(2, height - len(out) - 3)
             lines = lines[:keep] + [f'... {len(lines) - keep} more rows (jm status --all, jm ls -a)']
         out += [''] + lines
-    out.append('* = --now job, c = captured; R/P/H = running/pending/held tasks')
+    out.append('* = --now job, c = captured; R/P/H = running/pending/held tasks; UNIT = cap units per task')
     return '\n'.join(out)
 
 

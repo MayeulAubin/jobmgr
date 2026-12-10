@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from jm import sched, slurm  # noqa: E402
 
-CFG = {'night': [20, 5], 'limits': {'gpu': {'day': 4, 'night': 12, 'weekend': 12}},
+CFG = {'night': [20, 5], 'weekend': [[5, 0], [0, 5]], 'limits': {'gpu': {'day': 4, 'night': 12, 'weekend': 12}},
        'classes': {'gpu': {'partitions': ['gpu_v100'], 'qos': 'gpu', 'count': 'gpus'}, 'htc': {'partitions': ['htc'], 'qos': 'normal'}},
        'hand_room': 0.1, 'now_reserve': 0.05, 'capture_at': 0.99, 'capture_prio': 1000, 'stall_after_min': 20,
        'max_stalled_frac': 0.25, 'submit_per_cycle': 50}
@@ -29,7 +29,7 @@ def job(i, state='queued', cls='gpu', time=60, prio=0, n=1, sid=None, w=1, **kw)
 
 def task(sid, state='PENDING', reason='Priority', qos='gpu', part='gpu_v100', end=None, k=None):
     return dict(id=sid if k is None else f'{sid}_{k}', master=sid, name='x', partition=part, qos=qos, state=state,
-                reason=reason, limit=60, end=end, gpus=1, cmd='')
+                reason=reason, limit=60, end=end, gpus=1, cpus=1, mem_gb=1, nodes=1, cmd='')
 
 
 def st_of(*jobs):
@@ -56,6 +56,16 @@ class Parsing(unittest.TestCase):
                          [4, 2, 0, 1])
         self.assertEqual([slurm.gpus(x) for x in ({'gres': 'gpu:3'}, {'gpus': 'v100:2'}, {'mem': '4G'})], [3, 2, 0])
 
+    def test_node_units(self):
+        res = slurm.resources({'cpus-per-task': '5', 'mem': '50G', 'gres': 'gpu:1'})
+        self.assertEqual(res, dict(cpus=5, gpus=1, mem_gb=50.0, nodes=1))
+        self.assertEqual(slurm.resources({'ntasks': '2', 'cpus-per-task': '4', 'mem-per-cpu': '2000M'})['mem_gb'], 15.625)
+        cfg = {'classes': {'gpu': {'count': 'nodes', 'node': {'cpus': 20, 'gpus': 4, 'mem_gb': 190}},
+                           'cpu': {'count': 'nodes', 'node': {'cpus': 64, 'mem_gb': 192}}}}
+        self.assertEqual(sched.weight('gpu', res, cfg), 0.263)                        # memory share wins
+        self.assertEqual(sched.weight('cpu', dict(cpus=4, gpus=0, mem_gb=38, nodes=1), cfg), 0.198)
+        self.assertEqual(sched.weight('cpu', dict(cpus=64, gpus=0, mem_gb=4, nodes=2), cfg), 1.0)
+
     def test_spec(self):
         with tempfile.TemporaryDirectory() as d:
             Path(d, 's.sh').write_text('#!/bin/bash\n#SBATCH -p gpu_v100  # comment\n#SBATCH --time=2:00:00\n'
@@ -66,9 +76,14 @@ class Parsing(unittest.TestCase):
 
 class Windows(unittest.TestCase):
     def test_window(self):
-        w = lambda d, h: sched.window(WED + dt.timedelta(days=d, hours=h), [20, 5])
+        w = lambda d, h: sched.window(WED + dt.timedelta(days=d, hours=h), [20, 5], [[5, 0], [0, 5]])
         self.assertEqual([w(0, 4), w(0, 5), w(0, 19), w(0, 20)], ['night', 'day', 'day', 'night'])
         self.assertEqual([w(2, 21), w(3, 12), w(5, 4), w(5, 5)], ['night', 'weekend', 'weekend', 'day'])
+        # a cluster's windows: day 9-19, night 19-9, weekend Friday 19:00 -> Monday 09:00
+        v = lambda d, h: sched.window(WED + dt.timedelta(days=d, hours=h), [19, 9], [[4, 19], [0, 9]])
+        self.assertEqual([v(2, 18), v(2, 19), v(5, 8), v(5, 9), v(6, 19), v(0, 8)],
+                         ['day', 'weekend', 'weekend', 'day', 'night', 'night'])
+        self.assertEqual(sched.window(WED + dt.timedelta(days=2, hours=21), [20, 5]), 'weekend')   # default
 
     def test_anticipation(self):
         """At 02:00 a 4 h job fits the night cap (12) only if <= 3 others still run past 05:00 (day cap 4)."""
@@ -156,7 +171,8 @@ class EndToEnd(unittest.TestCase):
                         FAKE_SLURM=str(self.d / 'slurm.json'))
         (self.d / 'jm').mkdir()
         (self.d / 'jm' / 'config.json').write_text(json.dumps(
-            {'limits': {'gpu': {'day': 3, 'night': 3, 'weekend': 3}}, 'retries': 1}))
+            {'limits': {'gpu': {'day': 3, 'night': 3, 'weekend': 3}}, 'retries': 1,
+             'classes': {'gpu': {'partitions': ['gpu_v100'], 'qos': 'gpu', 'count': 'gpus'}}}))
 
     def jm(self, *a, env=None):
         p = subprocess.run([str(ROOT / 'bin' / 'jm'), *a], capture_output=True, text=True, cwd=self.d,

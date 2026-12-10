@@ -1,67 +1,137 @@
-# jm: job manager in front of sbatch
+# jobmgr (`jm`): a personal job manager for Slurm
 
-One daemon (a `htc_daemon` job) plus a command line tool. It replaces the cca watchdog, the `~/slurm_gate/gpu_sbatch` gate and
-the feeder/night-gate daemons. Python 3.9+, stdlib only. State in `$JM_HOME` (default `~/.jm`).
+`jm` sits between you and `sbatch`. You hand it jobs; a small daemon (itself a Slurm job) submits them when they fit:
+
+* **priorities and groups**: jobs belong to groups with a default priority; higher priority goes first;
+* **submit budget**: stays under your QOS submit limits (`MaxSubmitPU`, every array task counted), keeping room
+  for the jobs you submit by hand;
+* **running caps per time window**: e.g. 8 CPU nodes by day, 20 at night, no cap at the weekend. A job only starts
+  if it will not overflow a later, tighter window before its time limit ends;
+* **backfilling**: hard-to-place jobs waiting for resources do not block the queue (see below);
+* **watches**: restart long job chains that died, with optional mail;
+* **`jm status [host]`**: one table of everything, locally or on a remote cluster over ssh.
+
+Pure Python (3.9+), standard library only, no root, no database: state is a JSON file in `$JM_HOME` (default
+`~/.jm`), shared between the login node and the daemon's node (needs a home directory with working `flock`,
+e.g. NFSv4).
+
+## Install
+
+```bash
+git clone git@github.com:MayeulAubin/jobmgr.git ~/jobmgr && export PATH=~/jobmgr/bin:$PATH   # add to ~/.profile
+# or: pip install --user git+https://github.com/MayeulAubin/jobmgr.git
+```
+Install it on your laptop too if you want `jm status <cluster>` there (it only needs ssh access).
+
+Then write `~/.jm/config.json` (below), check one pass with `jm cycle --dry-run`, and start the daemon: `jm start`.
+
+## Commands
 
 ```
-jm submit [-g GROUP] [--prio N] [--after ID,ID] [--retries N] [--] <sbatch args>   # queued: prints jm ids
-jm submit --now [--wait SEC] [--prio N] [--] <sbatch args>                        # at once: prints the Slurm id
-jm ls [-a] [GROUP]          jm prio ID|group:NAME N         jm cancel ID|group:NAME
-jm status [HOST] [--json] [--all]   # job table sized to the terminal; HOST: over ssh ($JM_REMOTE_CMD, else
-                                    # `jm` on the remote PATH, else ~/jobmgr/bin/jm)
-jm start | jm stop          # submit / cancel the daemon;  jm cycle [--dry-run]: one pass by hand
+jm submit [-g GROUP] [--prio N] [--after ID,ID] [--retries N] [--] <sbatch args>   # queue: prints jm ids
+jm submit --now [--wait SEC] [-g GROUP] [--prio N] [--] <sbatch args>             # submit at once: Slurm id
+jm status [HOST] [--all] [--json]      # table sized to the terminal; HOST: over ssh
+jm ls [-a] [GROUP]                     # jm jobs (-a: finished ones too)
+jm prio ID[,ID..]|group:NAME N         # group:NAME sets the group default
+jm cancel ID[,ID..]|group:NAME
+jm start | jm stop                     # submit / cancel the daemon
+jm cycle [--dry-run]                   # one scheduling pass by hand (--dry-run: print what it would do)
 ```
 
-## Rules
+`jm submit` takes the same arguments as `sbatch` (the script's `#SBATCH` lines are read too). A queued job is later
+submitted from the same directory and with the same environment as your `jm submit` call.
 
-* **Groups**: a job's group is `-g`, else its job name. `jm prio group:NAME N` sets the group default; a job's own
-  `--prio` wins. Higher runs first.
-* **Submit budget** (per QOS, Slurm `MaxSubmitPU`, array tasks counted, hand-submitted jobs included): the queue is fed
-  up to 85 % (`1 - hand_room - now_reserve`); `--now` may go up to 90 %; the last 10 % is for hand submissions.
-* **Capture**: at 99 % of a QOS limit, hand-submitted jobs (of a known class) become jm jobs (group `captured`,
-  priority 1000), and jm evicts its own lowest-priority wholly pending queued jobs back to its queue until the QOS
-  is at 90 % again. jm never touches jobs held by you (it releases only what it held).
-* **`--now`** (chains: tiled_loop, Fisher stage; set `-g` to group them): needs submit room only; never held nor evicted, but counted in the
-  running caps. If the QOS is full, it evicts lower-priority queued jm work instead of waiting for the queue to drain;
-  it only waits (exit 75 after `--wait`) when hand / captured / `--now` jobs fill everything.
-* **Running caps** (`limits`, per class and window, jm jobs only): a job starts only if the cap holds now *and* at
-  every later window change before its time limit ends: at 02:00 a 6 h job does not start if it would overflow the
-  05:00 day cap. Pending jm jobs that no longer fit (e.g. at 04:30) are held, then released when they fit.
-* **Units**: a class counts jobs, or GPUs with `"count": "gpus"` (default for gpu): caps are then in GPUs.
-* **Backfill**: the whole queue is scanned in priority order, every job that fits starts. A jm job pending in Slurm
-  longer than `stall_after_min` (waiting for resources) is *stalled*: its group gets no new submission, and only
-  `max_stalled_frac` of the cap (at least one job per class) stays in Slurm as probes, not counted against the cap
-  now; the other stalled jobs go back to the jm queue (resubmittable after `stall_backoff_min`). Example: A (prio 60,
-  4 GPUs/job, hard to place) and B (prio 50, 1 GPU): A keeps a probe in the Slurm queue, B fills the cap meanwhile,
-  and A gets the room back as soon as its jobs start. The cap can be exceeded by the probes if they start.
-* Arrays above `array_chunk` tasks (or above the class's smallest cap) are split into separate jm jobs.
-* Queued jobs are submitted with the submitter's environment and working directory, as sbatch would have.
-* `--after`: jm-side dependency (after the jm job ended COMPLETED); a failed dependency blocks the job.
-* `--retries N`: re-queue after FAILED / TIMEOUT / NODE_FAIL / OUT_OF_MEMORY.
+* **Groups**: `-g`, else the job name. A job's own `--prio` wins over its group's.
+* **`--now`**: for job chains that need the Slurm id at once (`--parsable` and `--dependency=afterok:<id>` work as
+  with sbatch). Needs submit room only, not the running caps; never held nor sent back. If the QOS is full, it
+  sends lower-priority queued jm jobs back to the jm queue to make room; it only waits when your hand-submitted and
+  `--now` jobs fill the budget, and gives up with exit code 75 after `--wait SEC` (0 = wait forever).
+* **`--after`**: start after these jm jobs completed successfully; if one fails, the job is blocked.
+* **`--retries N`**: requeue after FAILED / TIMEOUT / NODE_FAIL / OUT_OF_MEMORY.
+* Arrays bigger than `array_chunk` tasks (or than the class's smallest cap) are split into several jm jobs.
 
-## Config (`$JM_HOME/config.json`, re-read every cycle; defaults in `jm/cli.py:DEFAULTS`)
+## How jobs are scheduled
+
+**Submit budget** (per QOS, from `sacctmgr` or `submit_limits`; counts jobs, every array task counted, including the
+jobs you did not submit through jm): the jm queue is fed up to `1 - hand_room - now_reserve` (85 %) of the limit;
+`--now` may go up to `1 - hand_room` (90 %); the rest is for hand submissions. If the total still reaches
+`capture_at` (99 %), jm *captures* your hand-submitted jobs (group `captured`, priority `capture_prio`: they are jm
+jobs from then on, counted in the caps) and sends its own lowest-priority pending jobs back to its queue until the
+QOS is at 90 % again. Jobs you held yourself are never released by jm.
+
+**Running caps** (`limits`, per class and window, jm jobs only): at every cycle the queue is walked in priority order
+and each job that fits is submitted. A job fits if the cap holds now *and* at every later window change before its
+time limit ends: at 02:00, a 6 h job does not start if it would still run when the tighter day cap begins. Jobs
+already pending in Slurm that no longer fit (e.g. at 08:30) are held, and released when they fit again.
+
+**Units**: a class counts jobs (`"count": "jobs"`, default), GPUs (`"gpus"`) or node equivalents (`"nodes"`): a job
+weighs the largest of its CPU, memory and GPU shares of the class's `node`, so with 20-CPU / 4-GPU / 190 GB nodes a
+1-GPU, 5-CPU, 50 GB job counts 0.263 node.
+
+**Backfilling**: say group A (priority 60) holds 1000 jobs of 4 GPUs each, hard to place, and group B (priority 50)
+100 jobs of 1 GPU. A job pending in Slurm longer than `stall_after_min` is *stalled*: it no longer counts against the
+cap now, its group gets no new submissions, and only `max_stalled_frac` of the cap (at least one job per class) stays
+in Slurm as probes; the other stalled jobs go back to the jm queue for `stall_backoff_min`. So A keeps a probe in the
+Slurm queue while B fills the cap, and A gets the room back as soon as its jobs start. The cap can be exceeded by the
+probes, if they start.
+
+## Configuration: `$JM_HOME/config.json`
+
+Re-read at every cycle. Every key is optional (defaults in `jm/cli.py`, `DEFAULTS`). An example, for a cluster with
+4-GPU nodes and 64-CPU nodes, capped by day and at night but not at the weekend:
 
 ```json
 {
-  "limits": {"gpu": {"day": 4, "night": 12, "weekend": 12}, "htc": {"day": 100, "night": 600, "weekend": 600}},
-  "night": [20, 5],
-  "daemon": {"account": "euclid"},
-  "watches": [
-    {"name": "1024A", "jobs": "/b11g_scola_1024/samples_tiled/test00_s0_sh0.1/",
-     "done": "test -f $RUN/slurm/COMPLETE", "stop": "cat $RUN/slurm/STOP",
-     "key": "tail -n 1 $RUN/slurm/jobs.txt | awk '{print $6}'",
-     "restart": "cd ~/sCOLA_LULO && source ... && python -m scola_lulo.lulo_b0.tiled_loop $RUN submit"}
-  ]
+  "classes": {
+    "gpu": {"partitions": ["gpu"], "qos": "normal", "count": "nodes", "node": {"cpus": 20, "gpus": 4, "mem_gb": 190}},
+    "cpu": {"partitions": ["cpu", "cpu_bigmem"], "qos": "normal", "count": "nodes", "node": {"cpus": 64, "mem_gb": 192}}
+  },
+  "night": [19, 9],
+  "weekend": [[4, 19], [0, 9]],
+  "limits": {"gpu": {"day": 2, "night": 6}, "cpu": {"day": 8, "night": 20}},
+  "daemon": {"partition": "cpu", "account": "myproject", "time": "7-00:00:00", "max_runtime_h": 160},
+  "mail": false
 }
 ```
-(`$RUN` stands for the run directory: write it out in each command.)
-Classes map partitions to a class and its QOS (`classes`, default gpu = gpu_v100/gpu_h100, htc = htc/htc_highmem);
-jobs on other partitions (htc_daemon...) are never capped nor captured. A watch is alive while a queued job's name or
-command contains `jobs`; dead twice in a row (`watch_period`) -> `restart`, at most `max_restarts` (3) per `key`.
-Mails (opt-in, `"mail": true`): restarts, stops, captures, repeated cycle failures, daily status after
-`daily_hour`. Without it the events are only in the daemon log.
 
-The daemon resubmits itself (afterany dependency) before `max_runtime_h`. `jm status` says DOWN? when the last cycle
-is older than 3 periods.
+| key | meaning (default) |
+|---|---|
+| `classes` | class name -> `partitions` it covers, `qos` used for the budget check before submission, `count`, `node`. Jobs on other partitions are never capped nor captured. |
+| `night`, `weekend` | night = [start hour, end hour] (`[20, 7]`); weekend = [[weekday, hour], [weekday, hour]], Monday = 0 (Friday night start -> Monday night end). Windows change on whole hours. |
+| `limits` | class -> window (`day`, `night`, `weekend`) -> cap in the class's units; absent = no cap. |
+| `submit_limits` | QOS -> submit limit, overriding `sacctmgr` (useful when the limit is per account or not visible). |
+| `hand_room`, `now_reserve`, `capture_at`, `capture_prio` | budget fractions and capture (0.10, 0.05, 0.99, 1000). |
+| `stall_after_min`, `max_stalled_frac`, `stall_backoff_min` | backfilling (20, 0.25, 60). |
+| `array_chunk`, `submit_per_cycle`, `default_time_min`, `retries`, `period` | (20, 50, 60, 0, 60 s) |
+| `daemon` | `partition`, `qos`, `account`, `time`, `mem` of the daemon job; it resubmits itself (afterany) after `max_runtime_h`. |
+| `mail`, `mail_to`, `daily_hour` | mails off by default; `true` sends restarts, stops, captures, repeated failures and a daily status (to `$USER` via `mail`, or `mail_to`). |
+| `watches`, `watch_period` | see below (1800 s). |
 
-Tests: `python3 -m unittest tests.test_jm` (pure scheduling + end to end against `tests/fakeslurm.py`).
+### Watches
+
+```json
+"watches": [{"name": "run7", "jobs": "/scratch/me/run7/",
+             "done": "test -f /scratch/me/run7/COMPLETE", "stop": "cat /scratch/me/run7/STOP",
+             "key": "cat /scratch/me/run7/step", "restart": "cd /scratch/me/run7 && ./submit_next.sh",
+             "max_restarts": 3}]
+```
+A watch is alive while one of your queued jobs has `jobs` in its name or command. Every `watch_period`: `done`
+exiting 0 = complete (reported once); `stop` exiting 0 = stopped on purpose (its output reported once); seen dead twice
+in a row -> `restart`, at most `max_restarts` times per value printed by `key` (the chain's current step). Commands run
+with `bash -c` in the daemon's environment; long setups belong in a script.
+
+## Remote status
+
+`jm status cluster.example.org` runs `jm status --json` there over ssh (non-interactive login shell: `jm` must be on
+the PATH set in `~/.profile`, or installed in `~/jobmgr`; override with `JM_REMOTE_CMD`) and renders it locally, sized
+to your terminal.
+
+## Files in `$JM_HOME`
+
+`config.json` (yours), `state.json` (jobs, groups, last snapshot), `env/` (environments of queued jobs),
+`watch.json`, `history.jsonl` (finished jobs after `keep_done_days`), `daemon_<jobid>.out` (daemon log), `lock`.
+
+## Tests
+
+`python3 -m unittest tests.test_jm`: scheduling as pure functions, plus an end-to-end run against a fake Slurm
+(`tests/fakeslurm.py`).

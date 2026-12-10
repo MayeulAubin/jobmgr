@@ -12,7 +12,7 @@ NOVAL = {'--parsable', '--hold', '-H', '--exclusive', '--requeue', '--no-requeue
          '--use-min-nodes', '--ignore-pbs', '--wait', '-W', '--no-kill', '-k', '--help', '-h', '--usage',
          '--version', '-V'}
 SHORT = {'-p': 'partition', '-t': 'time', '-a': 'array', '-J': 'job-name', '-q': 'qos', '-d': 'dependency',
-         '-A': 'account', '-o': 'output'}
+         '-A': 'account', '-o': 'output', '-c': 'cpus-per-task', '-n': 'ntasks', '-N': 'nodes', '-G': 'gpus'}
 
 
 class SlurmError(RuntimeError):
@@ -144,6 +144,26 @@ def gpus(spec):
     return 0
 
 
+def mem_gb(s):
+    """Slurm memory size ('50G', '4000M', '4000' = MB, '1T') -> GB."""
+    s = (s or '').strip().upper().rstrip('B')
+    if not s or not s[0].isdigit():
+        return 0.0
+    unit = s[-1] if s[-1] in 'KMGT' else 'M'
+    num = float(s.rstrip('KMGT') or 0)
+    return num * {'K': 1 / 1048576, 'M': 1 / 1024, 'G': 1, 'T': 1024}[unit]
+
+
+def resources(spec):
+    """{cpus (total), gpus (per node), mem_gb (per node), nodes} requested by one job / array task."""
+    def num(k, d=1):
+        v = (spec.get(k) or '').split('-')[0]
+        return int(v) if v.isdigit() else d
+    cpus = num('cpus-per-task') * num('ntasks')
+    mem = mem_gb(spec.get('mem')) or mem_gb(spec.get('mem-per-cpu')) * cpus
+    return dict(cpus=cpus, gpus=gpus(spec), mem_gb=round(mem, 3), nodes=num('nodes'))
+
+
 def parse_ts(s):
     try:
         return dt.datetime.fromisoformat(s).timestamp()
@@ -160,17 +180,20 @@ def run(cmd, env=None, cwd=None, timeout=300, check=True):
     return p
 
 
-SQ_FMT = '%i|%A|%j|%P|%q|%T|%r|%l|%e|%b|%o'
+SQ_FMT = '%i|%A|%j|%P|%q|%T|%r|%l|%e|%b|%C|%m|%D|%o'
 
 
 def squeue(user):
     """One dict per job / array task of `user` (array tasks expanded, as Slurm counts them for the submit limit)."""
     tasks = []
     for line in run(['squeue', '-u', user, '-h', '-r', '-o', SQ_FMT]).stdout.splitlines():
-        f = line.split('|', 10)
-        if len(f) == 11:
+        f = line.split('|', 13)
+        if len(f) == 14:
+            nodes = int(f[12]) if f[12].isdigit() else 1
             tasks.append(dict(id=f[0], master=f[1], name=f[2], partition=f[3], qos=f[4], state=f[5], reason=f[6],
-                              limit=parse_time(f[7]), end=parse_ts(f[8]), gpus=gpus({'tres': f[9]}), cmd=f[10]))
+                              limit=parse_time(f[7]), end=parse_ts(f[8]), gpus=gpus({'tres': f[9]}),
+                              cpus=int(f[10]) if f[10].isdigit() else 1, mem_gb=mem_gb(f[11]), nodes=nodes,
+                              cmd=f[13]))
     return tasks
 
 
