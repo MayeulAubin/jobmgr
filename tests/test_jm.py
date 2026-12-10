@@ -111,6 +111,16 @@ class Scheduling(unittest.TestCase):
         subs = [int(i) for a, i in acts if a == 'submit']
         self.assertEqual(subs, list(range(100, 116)))                 # 16 B jobs, no A
 
+    def test_node_units_schedule(self):
+        """Fractional node units: a 2-node day cap takes 7 jobs of 0.263 node (7 x 0.263 = 1.84), not 8."""
+        now = ts(0, 12)
+        cfg = dict(CFG, classes={'gpu': {'partitions': ['gpu_v100'], 'qos': 'gpu', 'count': 'nodes'}},
+                   limits={'gpu': {'day': 2, 'night': 6}})
+        run = job(1, 'slurm', sid='1', w=0.263)
+        q = [job(10 + i, w=0.263, time=30) for i in range(10)]
+        acts = sched.schedule(st_of(run, *q), [task('1', 'RUNNING', end=now + 600)], now, cfg, {'gpu': 100})
+        self.assertEqual(len(acts), 6)
+
     def test_fresh_pending_counts(self):
         """Not stalled yet: a freshly submitted A job counts against the cap now."""
         now = ts(0, 12)

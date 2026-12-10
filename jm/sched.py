@@ -19,7 +19,6 @@ cap. The cap can be exceeded by at most the probes, if they start. Pending jm jo
 """
 from __future__ import annotations
 
-import bisect
 import datetime as dt
 from collections import Counter, defaultdict
 
@@ -56,24 +55,26 @@ class Proj:
 
     def __init__(self, caps, win, bounds):
         self.caps, self.win, self.bounds = caps or {}, win, bounds
-        self.ends, self.now = [], 0
+        self.now, self.occ = 0.0, [0.0] * len(bounds)
 
     def cap(self, w):
         return self.caps.get(w, INF)
 
     def fits(self, units, end, now=True):
-        if now and self.now + units > self.cap(self.win):
+        if now and self.now + units > self.cap(self.win) + 1e-9:
             return False
-        for ts, w in self.bounds:
+        for (ts, w), o in zip(self.bounds, self.occ):
             if ts >= end:
                 break
-            if len(self.ends) - bisect.bisect_right(self.ends, ts) + units > self.cap(w):
+            if o + units > self.cap(w) + 1e-9:
                 return False
         return True
 
     def add(self, units, end, now=True):
-        for _ in range(units):
-            bisect.insort(self.ends, end)
+        for i, (ts, _) in enumerate(self.bounds):
+            if ts >= end:
+                break
+            self.occ[i] += units
         if now:
             self.now += units
 
