@@ -9,6 +9,8 @@ import getpass
 import hashlib
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -23,7 +25,7 @@ DEFAULTS = {
     'period': 60,                  # s between scheduling cycles
     'night': [20, 5],              # night window hours; weekend = Sat 00:00 -> Mon night end
     'limits': {},                  # running caps of jm jobs: {class: {day: n, night: n, weekend: n}}, absent = no cap
-    'classes': {'gpu': {'partitions': ['gpu_v100', 'gpu_h100'], 'qos': 'gpu'},
+    'classes': {'gpu': {'partitions': ['gpu_v100', 'gpu_h100'], 'qos': 'gpu', 'count': 'gpus'},
                 'htc': {'partitions': ['htc', 'htc_highmem'], 'qos': 'normal'}},
     'submit_limits': {},           # override of sacctmgr MaxSubmitPU per QOS
     'hand_room': 0.10,             # fraction of each submit limit left to hand-submitted jobs
@@ -31,14 +33,16 @@ DEFAULTS = {
     'capture_at': 0.99,            # capture hand jobs when a QOS reaches this fraction of its limit
     'capture_prio': 1000,
     'now_prio': 500,               # default priority of `submit --now` jobs (only matters for what they may evict)
-    'stall_after_min': 20,
-    'max_stalled_frac': 0.25,
+    'stall_after_min': 20,         # pending longer than this (waiting for resources) = stalled
+    'max_stalled_frac': 0.25,      # stalled jobs kept in Slurm as probes, as a fraction of the cap (min one job)
+    'stall_backoff_min': 60,       # a stalled job sent back to the queue waits this long before resubmission
     'array_chunk': 20,
     'submit_per_cycle': 50,
     'default_time_min': 60,
     'retries': 0,
     'watch_period': 1800,
     'daily_hour': 8,
+    'mail': False,                 # mails (restarts, captures, failures, daily status) are opt-in
     'mail_to': '',
     'keep_done_days': 7,
     'daemon': {'partition': 'htc_daemon', 'qos': 'daemon', 'account': '', 'time': '12-00:00:00', 'mem': '2G',
@@ -85,7 +89,9 @@ def log(msg):
 
 
 def mail(cfg, subject, body):
-    log(f'MAIL: {subject}')
+    log(f'{"MAIL" if cfg["mail"] else "event"}: {subject}')
+    if not cfg['mail']:
+        return
     try:
         subprocess.run(['mail', '-s', f'[jm {os.uname().nodename.split(".")[0]}] {subject}', cfg['mail_to'] or USER],
                        input=body, text=True, timeout=60)
@@ -118,11 +124,12 @@ def new_jobs(st, cfg, args, cwd, group=None, prio=None, after=(), retries=None, 
     qos = spec.get('qos') or cfg['classes'].get(cls, {}).get('qos', 'normal')
     name = spec.get('job-name') or (Path(slurm.split_args(args)[1][0]).name if slurm.split_args(args)[1] else 'wrap')
     t = slurm.parse_time(spec['time']) if spec.get('time') else cfg['default_time_min']
+    w = sched.weight(cls, slurm.gpus(spec), cfg)
     arrays = [None]
     if spec.get('array'):
         arrays = [spec['array']]
         if chunk:
-            caps = [v for v in cfg['limits'].get(cls, {}).values()]
+            caps = [v // w for v in cfg['limits'].get(cls, {}).values()]
             arrays = slurm.split_array(spec['array'], max(1, min([cfg['array_chunk']] + caps)))
     env = save_env()
     out = []
@@ -132,7 +139,8 @@ def new_jobs(st, cfg, args, cwd, group=None, prio=None, after=(), retries=None, 
         n = len(slurm.array_ids(a)) if a else 1
         thr = slurm.array_throttle(a) if a else None
         st['jobs'][jid] = dict(id=jid, seq=st['seq'], group=group or name, name=name, state='queued', slurm_id=None,
-                               cls=cls, qos=qos, n=n, run_units=min(n, thr or n), time=t, prio=prio,
+                               cls=cls, part=spec.get('partition', ''), qos=qos, n=n, w=w,
+                               run_units=min(n, thr or n) * w, time=t, prio=prio,
                                after=list(after), retries=cfg['retries'] if retries is None else retries,
                                args=list(args), array=a if len(arrays) > 1 else None, cwd=cwd, env=env,
                                queued=time.time())
@@ -301,7 +309,10 @@ def cycle(cfg, dry=False):
             if dry:
                 log(f'[dry] {a} {jid} {j["name"]} ({j["group"]}, {j["n"]} tasks)'); continue
             try:
-                if a == 'submit':
+                if a == 'requeue':
+                    evict(j)
+                    j['not_before'] = now + cfg['stall_backoff_min'] * 60
+                elif a == 'submit':
                     j.update(state='slurm', slurm_id=sbatch(j), since=time.time(), submitted=time.time(), held=False)
                     log(f'submit {jid} {j["name"]} -> {j["slurm_id"]}')
                 else:
@@ -485,49 +496,133 @@ def cmd_ls(argv):
 
 
 def status_data():
-    st = load()
-    return dict(home=str(HOME), host=os.uname().nodename, now=time.time(), daemon=st.get('daemon'), snap=st.get('snap'))
+    st, now = load(), time.time()
+    keep = ('id', 'group', 'name', 'state', 'slurm_id', 'n', 'w', 'cls', 'part', 'time', 'held', 'pinned', 'captured',
+            'submitted', 'queued', 'ended', 'not_before', 'after', 'error', 'slurm_states')
+    jobs = [dict({k: j.get(k) for k in keep}, prio=sched.prio(j, st['groups'])) for j in st['jobs'].values()
+            if j['state'] in ('queued', 'slurm') or now - (j.get('ended') or 0) < 86400]
+    return dict(home=str(HOME), host=os.uname().nodename, now=now, daemon=st.get('daemon'), snap=st.get('snap'),
+                jobs=jobs)
 
 
-def render(d):
-    out = [f'jm on {d["host"]} ({d["home"]})']
+def ago(now, t):
+    if not t:
+        return ''
+    m = int(max(0, now - t) // 60)
+    return f'{m}m' if m < 60 else f'{m // 60}h{m % 60:02d}' if m < 1440 else f'{m // 1440}d{m % 1440 // 60}h'
+
+
+def mins(m):
+    return 'inf' if m is None else f'{m // 60}:{m % 60:02d}' if m < 1440 else f'{m // 1440}-{m % 1440 // 60:02d}'
+
+
+def job_rows(d):
+    """One row per job in Slurm or ended badly, one per group for its queued jobs."""
+    now, live = d['now'], (d.get('snap') or {}).get('jobs', {})
+    rows, queued = [], {}
+    for j in d.get('jobs', []):
+        if j['state'] == 'queued':
+            q = queued.setdefault(j['group'], dict(j, ids=[], n=0, wait=0))
+            q['ids'].append(int(j['id'])); q['n'] += j['n']; q['prio'] = max(q['prio'], j['prio'])
+            q['wait'] += bool(j.get('not_before') and j['not_before'] > now)
+            continue
+        v = live.get(j['id'], {})
+        mark = '*' if j.get('pinned') else 'c' if j.get('captured') else ''
+        if j['state'] == 'slurm':
+            stt = 'RUN' if v.get('running') else 'HELD' if v.get('held') else 'PEND'
+            info = v.get('reason', '')
+        else:
+            stt = j['state'].upper()
+            info = j.get('error') or ' '.join(j.get('slurm_states') or [])
+        rows.append(dict(order=0 if j['state'] == 'slurm' else 2, id=j['id'], group=j['group'], name=j['name'],
+                         st=stt + mark, slurm=j.get('slurm_id') or '', prio=f'{j["prio"]:g}', R=v.get('running', ''),
+                         P=v.get('pending', ''), H=v.get('held', ''), tasks=j['n'], gpu=j.get('w') or '',
+                         part=j.get('part') or '', limit=mins(j['time']),
+                         age=ago(now, j.get('ended') if j['state'] != 'slurm' else j.get('submitted')), info=info))
+    for g, q in queued.items():
+        ids = sorted(q['ids'])
+        info = [f'{q["wait"]} in backoff'] if q['wait'] else []
+        info += [f'after {",".join(q["after"])}'] if q.get('after') else []
+        rows.append(dict(order=1, id=f'{ids[0]}' + (f'..{ids[-1]}' if len(ids) > 1 else ''), group=g, name=q['name'],
+                         st='QUEUED', slurm=f'{len(ids)} jobs', prio=f'{q["prio"]:g}', R='', P='', H='', tasks=q['n'],
+                         gpu=q.get('w') or '', part=q.get('part') or '', limit=mins(q['time']),
+                         age=ago(now, q.get('queued')), info=' '.join(info)))
+    return sorted(rows, key=lambda r: (r['order'], -float(r['prio']), r['group'], str(r['id'])))
+
+
+# (key, header, drop rank: higher is dropped first when too wide, 0 never; flexible width)
+COLS = [('id', 'ID', 0, False), ('group', 'GROUP', 0, True), ('name', 'NAME', 3, True), ('st', 'STATE', 0, False),
+        ('slurm', 'SLURM', 5, False), ('prio', 'PRIO', 0, False), ('R', 'R', 0, False), ('P', 'P', 0, False),
+        ('H', 'H', 4, False), ('tasks', 'TASKS', 6, False), ('gpu', 'GPU', 7, False), ('part', 'PARTITION', 9, False),
+        ('limit', 'LIMIT', 8, False), ('age', 'AGE', 2, False), ('info', 'INFO', 1, True)]
+
+
+def table(rows, width):
+    cols = list(COLS)
+    W = {k: max([len(h)] + [len(str(r[k])) for r in rows]) for k, h, _, _ in cols}
+    def used():
+        return sum(W[c[0]] for c in cols) + 2 * (len(cols) - 1)
+    for floor in (14, None):                       # shrink flexible columns, then drop columns, then shrink more
+        while used() > width:
+            flex = [c for c in cols if c[3] and W[c[0]] > (floor or len(c[1]) + 2)]
+            if flex:
+                W[max(flex, key=lambda c: W[c[0]])[0]] -= 1
+            elif floor and any(c[2] for c in cols):
+                cols.remove(max(cols, key=lambda c: c[2]))
+            else:
+                break
+    def fmt(vals):
+        return '  '.join(str(v)[:W[c[0]]].ljust(W[c[0]]) for c, v in zip(cols, vals)).rstrip()
+    return [fmt([c[1] for c in cols])] + [fmt([r[c[0]] for c in cols]) for r in rows]
+
+
+def render(d, width=120, height=None):
+    out = [f'jm@{d["host"].split(".")[0]}']
     dm, s = d.get('daemon'), d.get('snap')
     if not dm:
-        out.append('daemon: never ran')
+        out[0] += ': daemon never ran'
     else:
         age = d['now'] - dm['beat']
         ok = 'alive' if age < 3 * dm['period'] + 120 else 'DOWN?'
-        out.append(f'daemon: {ok}, job {dm["job"]} on {dm["host"]}, last cycle {age / 60:.0f} min ago')
-    if not s:
-        return '\n'.join(out)
-    nxt = f', {s["next"][1]} from {dt.datetime.fromtimestamp(s["next"][0]):%a %H:%M}' if s.get('next') else ''
-    out.append(f'window: {s["window"]}{nxt}')
-    out.append('submit budget (all my jobs / limit, hand-submitted):')
-    for q, v in sorted(s['qos'].items()):
-        out.append(f'  {q:<10} {v["total"]:>5} / {v["limit"] or "-":<5} hand {v["hand"]}')
-    out.append('running caps (jm jobs):')
-    for c, v in s['classes'].items():
-        out.append(f'  {c:<10} running {v["running"]:>4} / {v["cap"] if v["cap"] is not None else "-":<4} '
-                   f'pending {v["pending"]}, held {v["held"]}')
-    out.append('groups:')
-    for g, v in sorted(s['groups'].items(), key=lambda x: -s['group_prio'].get(x[0], 0)):
-        out.append(f'  {g:<20} prio {s["group_prio"].get(g, 0):>5g}  ' + ', '.join(f'{k} {n}' for k, n in sorted(v.items())))
+        out[0] += f': daemon {ok} (job {dm["job"]} on {dm["host"].split(".")[0]}, last cycle {age / 60:.0f} min ago)'
+    if s:
+        nxt = f', {s["next"][1]} from {dt.datetime.fromtimestamp(s["next"][0]):%a %H:%M}' if s.get('next') else ''
+        out.append(f'window {s["window"]}{nxt}')
+        out.append('submit budget: ' + ', '.join(
+            f'{q} {v["total"]}/{v["limit"] or "-"} (hand {v["hand"]})' for q, v in sorted(s['qos'].items())))
+        out.append('running caps: ' + ', '.join(
+            f'{c} {v["running"]}/{v["cap"] if v["cap"] is not None else "-"} (pend {v["pending"]}, held {v["held"]})'
+            for c, v in s['classes'].items()))
+    rows = job_rows(d)
+    if rows:
+        lines = table(rows, width)
+        if height and len(lines) > height - len(out) - 2:
+            keep = max(2, height - len(out) - 3)
+            lines = lines[:keep] + [f'... {len(lines) - keep} more rows (jm status --all, jm ls -a)']
+        out += [''] + lines
+    out.append('* = --now job, c = captured; R/P/H = running/pending/held tasks')
     return '\n'.join(out)
 
 
 def cmd_status(argv):
-    """jm status [host] [--json]: this machine's jm, or the one on `host` (over ssh; JM_REMOTE_CMD, default `jm`)."""
+    """jm status [host] [--json] [--all]: this machine's jm, or the one on `host` (over ssh: $JM_REMOTE_CMD, else
+    `jm` on the remote PATH, else ~/jobmgr/bin/jm). The table fits the terminal; --all: no row limit."""
     host = next((a for a in argv if not a.startswith('-')), None)
     if host:
-        rc = os.environ.get('JM_REMOTE_CMD', 'jm')
-        p = subprocess.run(['ssh', '-o', 'BatchMode=yes', host, f"bash -lc '{rc} status --json'"],
+        rc = os.environ.get('JM_REMOTE_CMD')
+        cmd = f'{rc} status --json' if rc else \
+            'if command -v jm >/dev/null; then jm status --json; else ~/jobmgr/bin/jm status --json; fi'
+        p = subprocess.run(['ssh', '-o', 'BatchMode=yes', host, 'bash', '-lc', shlex.quote(cmd)],
                            capture_output=True, text=True, timeout=120)
         if p.returncode:
             print(f'jm status {host}: {p.stderr.strip()}', file=sys.stderr); return 1
         d = json.loads(p.stdout)
     else:
         d = status_data()
-    print(json.dumps(d) if '--json' in argv else render(d))
+    if '--json' in argv:
+        print(json.dumps(d)); return 0
+    size = shutil.get_terminal_size((120, 40))
+    print(render(d, size.columns, None if '--all' in argv or not sys.stdout.isatty() else size.lines))
     return 0
 
 

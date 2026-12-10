@@ -12,7 +12,7 @@ sys.path.insert(0, str(ROOT))
 from jm import sched, slurm  # noqa: E402
 
 CFG = {'night': [20, 5], 'limits': {'gpu': {'day': 4, 'night': 12, 'weekend': 12}},
-       'classes': {'gpu': {'partitions': ['gpu_v100'], 'qos': 'gpu'}, 'htc': {'partitions': ['htc'], 'qos': 'normal'}},
+       'classes': {'gpu': {'partitions': ['gpu_v100'], 'qos': 'gpu', 'count': 'gpus'}, 'htc': {'partitions': ['htc'], 'qos': 'normal'}},
        'hand_room': 0.1, 'now_reserve': 0.05, 'capture_at': 0.99, 'capture_prio': 1000, 'stall_after_min': 20,
        'max_stalled_frac': 0.25, 'submit_per_cycle': 50}
 WED = dt.datetime(2026, 12, 9)          # a Wednesday
@@ -22,14 +22,14 @@ def ts(day, h, m=0):
     return (WED + dt.timedelta(days=day, hours=h, minutes=m)).timestamp()
 
 
-def job(i, state='queued', cls='gpu', time=60, prio=0, n=1, sid=None, **kw):
+def job(i, state='queued', cls='gpu', time=60, prio=0, n=1, sid=None, w=1, **kw):
     return dict(id=str(i), seq=i, group=kw.pop('group', 'g'), name=f'j{i}', state=state, slurm_id=sid, cls=cls,
-                qos='gpu' if cls == 'gpu' else 'normal', n=n, run_units=n, time=time, prio=prio, **kw)
+                qos='gpu' if cls == 'gpu' else 'normal', n=n, w=w, run_units=n * w, time=time, prio=prio, **kw)
 
 
 def task(sid, state='PENDING', reason='Priority', qos='gpu', part='gpu_v100', end=None, k=None):
     return dict(id=sid if k is None else f'{sid}_{k}', master=sid, name='x', partition=part, qos=qos, state=state,
-                reason=reason, limit=60, end=end, cmd='')
+                reason=reason, limit=60, end=end, gpus=1, cmd='')
 
 
 def st_of(*jobs):
@@ -50,6 +50,11 @@ class Parsing(unittest.TestCase):
         self.assertEqual(slurm.split_array('0-4,7%2', 3), ['0-2%2', '3-4,7%2'])
         self.assertEqual(slurm.with_array(['-a', '0-9', '-p', 'htc', 's.sh', 'x'], '3-4'),
                          ['-p', 'htc', '--array=3-4', 's.sh', 'x'])
+
+    def test_gpus(self):
+        self.assertEqual([slurm.gpus({'tres': x}) for x in ('gres/gpu:4', 'gres:gpu:v100:2', 'N/A', 'gpu:h100')],
+                         [4, 2, 0, 1])
+        self.assertEqual([slurm.gpus(x) for x in ({'gres': 'gpu:3'}, {'gpus': 'v100:2'}, {'mem': '4G'})], [3, 2, 0])
 
     def test_spec(self):
         with tempfile.TemporaryDirectory() as d:
@@ -78,14 +83,26 @@ class Windows(unittest.TestCase):
 
 class Scheduling(unittest.TestCase):
     def test_backfill_stalled(self):
-        """Day cap 4: four big jobs pending for an hour stop blocking; small jobs start beside them (max 25% = 1)."""
+        """Group A (prio 60, 4 GPUs/job) stalls in Slurm: one A probe stays (25% of the 16-GPU cap), the other stalled
+        A jobs go back to the queue, no new A is submitted, and B (prio 50, 1 GPU) fills the cap."""
         now = ts(0, 12)
-        big = [job(i, 'slurm', time=60, sid=str(i), since=now - 3600) for i in range(4)]
-        tasks = [task(str(i)) for i in range(4)]
-        q = [job(10, time=30), job(11, time=30)]
-        acts = sched.schedule(st_of(*big, *q), tasks, now, CFG, {'gpu': 100})
-        # 1 big job may stall (25% of 4); the 3 others count now -> room for 1 small job; nothing is held
-        self.assertEqual(acts, [('submit', '10')])
+        cfg = dict(CFG, limits={'gpu': {'day': 16, 'night': 16, 'weekend': 16}})
+        a_in = [job(i, 'slurm', sid=str(i), w=4, prio=60, group='A', since=now - 3600) for i in range(4)]
+        a_q = [job(10 + i, w=4, prio=60, group='A') for i in range(50)]
+        b_q = [job(100 + i, prio=50, group='B') for i in range(30)]
+        tasks = [task(str(i), reason='Resources') for i in range(4)]
+        acts = sched.schedule(st_of(*a_in, *a_q, *b_q), tasks, now, cfg, {'gpu': 100})
+        self.assertEqual([a for a in acts if a[0] == 'requeue'], [('requeue', '1'), ('requeue', '2'), ('requeue', '3')])
+        subs = [int(i) for a, i in acts if a == 'submit']
+        self.assertEqual(subs, list(range(100, 116)))                 # 16 B jobs, no A
+
+    def test_fresh_pending_counts(self):
+        """Not stalled yet: a freshly submitted A job counts against the cap now."""
+        now = ts(0, 12)
+        cfg = dict(CFG, limits={'gpu': {'day': 4, 'night': 4, 'weekend': 4}})
+        a = job(1, 'slurm', sid='1', w=4, since=now - 60)
+        acts = sched.schedule(st_of(a, job(2)), [task('1', reason='Resources')], now, cfg, {'gpu': 100})
+        self.assertEqual(acts, [])
 
     def test_hold_before_day(self):
         """04:30, night cap 12 -> day cap 4: a fresh pending 3 h job beyond the day cap is held, released later."""
@@ -174,7 +191,8 @@ class EndToEnd(unittest.TestCase):
         self.assertTrue(p.stdout.strip().isdigit(), p.stdout + p.stderr)
         self.assertEqual(sum(1 for j in self.slurm()['jobs'].values() if j['qos'] == 'gpu'), 9)
         out = self.jm('status').stdout
-        self.assertIn('gpu', out)
+        self.assertIn('QUEUED', out)
+        self.assertIn('RUN', out.replace('PEND', 'RUN'))
         self.assertIn('shA', self.jm('ls').stdout)
 
 

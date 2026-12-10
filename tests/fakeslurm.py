@@ -20,14 +20,14 @@ if cmd == 'sbatch':
     db['jobs'][jid] = dict(name=spec.get('job-name', 'x'), part=spec.get('partition', 'htc'),
                            qos=spec.get('qos') or ('gpu' if spec.get('partition', '').startswith('gpu') else 'normal'),
                            time=spec.get('time', '1:00:00'), tasks={str(i): ['PENDING', 'Priority'] for i in ids},
-                           env_x=os.environ.get('JM_TEST_X', ''))
+                           env_x=os.environ.get('JM_TEST_X', ''), gres=f'gres/gpu:{slurm.gpus(spec)}' if slurm.gpus(spec) else 'N/A')
     print(jid)
 elif cmd == 'squeue':
     for jid, j in db['jobs'].items():
         for i, (s, r) in j['tasks'].items():
             tid = jid if i == 'None' else f'{jid}_{i}'
             print('|'.join([tid, jid, j['name'], j['part'], j['qos'], s, r if s == 'PENDING' else 'None',
-                            j['time'], 'N/A', '/x/' + j['name']]))
+                            j['time'], 'N/A', j.get('gres', 'N/A'), '/x/' + j['name']]))
 elif cmd == 'scontrol':
     for t in db['jobs'][args[1]]['tasks'].values():
         if t[0] == 'PENDING':

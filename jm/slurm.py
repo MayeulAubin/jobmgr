@@ -130,6 +130,20 @@ def split_array(spec, chunk):
     return [compress(ids[i:i + chunk]) + sfx for i in range(0, len(ids), chunk)]
 
 
+def gpus(spec):
+    """GPUs per node of a submission ({--gres, --gpus, --gpus-per-node}) or of a squeue %b string ('gres/gpu:v100:2')."""
+    for v in (spec.get('gres', ''), spec.get('tres', '')):
+        for item in v.split(','):
+            if 'gpu' in item:
+                last = item.split('gpu', 1)[1].split('(')[0].split(':')[-1]
+                return int(last) if last.isdigit() else 1
+    for k in ('gpus', 'gpus-per-node'):
+        if spec.get(k):
+            last = spec[k].split(':')[-1]
+            return int(last) if last.isdigit() else 1
+    return 0
+
+
 def parse_ts(s):
     try:
         return dt.datetime.fromisoformat(s).timestamp()
@@ -146,17 +160,17 @@ def run(cmd, env=None, cwd=None, timeout=300, check=True):
     return p
 
 
-SQ_FMT = '%i|%A|%j|%P|%q|%T|%r|%l|%e|%o'
+SQ_FMT = '%i|%A|%j|%P|%q|%T|%r|%l|%e|%b|%o'
 
 
 def squeue(user):
     """One dict per job / array task of `user` (array tasks expanded, as Slurm counts them for the submit limit)."""
     tasks = []
     for line in run(['squeue', '-u', user, '-h', '-r', '-o', SQ_FMT]).stdout.splitlines():
-        f = line.split('|', 9)
-        if len(f) == 10:
+        f = line.split('|', 10)
+        if len(f) == 11:
             tasks.append(dict(id=f[0], master=f[1], name=f[2], partition=f[3], qos=f[4], state=f[5], reason=f[6],
-                              limit=parse_time(f[7]), end=parse_ts(f[8]), cmd=f[9]))
+                              limit=parse_time(f[7]), end=parse_ts(f[8]), gpus=gpus({'tres': f[9]}), cmd=f[10]))
     return tasks
 
 

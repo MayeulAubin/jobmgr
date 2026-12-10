@@ -7,10 +7,14 @@ Two budgets:
     lowest-priority pending jobs back to its queue until the total is back to (1 - hand_room).
   * running cap, per class (gpu, htc...) and window (day, night, weekend), counting jm jobs only. A job is started
     only if the cap holds now AND at every later window change before its time limit ends (no overflow at 05:00).
+Units: a class counts jobs, or GPUs ("count": "gpus"); array tasks count one each.
 Backfill: the queue is walked in priority order and every job that fits starts, not just the head. A jm job pending in
-Slurm for more than stall_after_min stops counting against the cap *now* (so smaller jobs can run beside it), up to
-max_stalled_frac of the cap; it still counts at later window changes. Pending jm jobs that do not fit are held
-(scontrol hold) and released when they fit again: that is how a long night job is kept from starting at 04:00.
+Slurm for more than stall_after_min (waiting for resources) is "stalled": it stops counting against the cap now, its
+group gets no new submission while it waits, and only max_stalled_frac of the cap (at least one job per class) stays
+in Slurm as probes; the other stalled jobs go back to the jm queue (retried after stall_backoff_min). So a high
+priority group of hard-to-place jobs (4 GPUs each) keeps a probe in the Slurm queue while lower priority groups use the
+cap. The cap can be exceeded by at most the probes, if they start. Pending jm jobs that would overflow a later window
+(e.g. a 3 h job at 04:30) are held (scontrol hold), or sent back to the queue if stalled, and released when they fit.
 """
 from __future__ import annotations
 
@@ -84,6 +88,11 @@ def classify(partition, cfg):
     return None
 
 
+def weight(cls, gpus, cfg):
+    """Units of one task in its class: GPUs for a class with "count": "gpus", else 1."""
+    return max(1, gpus) if cfg['classes'].get(cls, {}).get('count') == 'gpus' else 1
+
+
 def prio(j, groups):
     if j.get('prio') is not None:
         return j['prio']
@@ -122,8 +131,10 @@ def capture(st, tasks, cfg, limits, now):
             continue
         st['seq'] += 1
         jid = str(st['seq'])
+        w = weight(cls, ts[0]['gpus'], cfg)
         st['jobs'][jid] = dict(id=jid, seq=st['seq'], group='captured', name=ts[0]['name'], state='slurm',
-                               slurm_id=sid, cls=cls, qos=q, n=len(ts), run_units=len(ts), time=ts[0]['limit'],
+                               slurm_id=sid, cls=cls, qos=q, n=len(ts), w=w, run_units=len(ts) * w,
+                               time=ts[0]['limit'], part=ts[0]['partition'],
                                prio=cfg['capture_prio'], captured=True, since=now, submitted=now)
         new.append(jid)
     return new
@@ -160,7 +171,7 @@ def overflow_evictions(st, tasks, cfg, limits):
 
 
 def schedule(st, tasks, now, cfg, limits):
-    """[(action, jm id)] with action in hold / release / submit, in order."""
+    """[(action, jm id)] with action in hold / release / requeue / submit, in order."""
     nowd = dt.datetime.fromtimestamp(now)
     night = cfg['night']
     win, bounds = window(nowd, night), boundaries(nowd, night)
@@ -168,7 +179,7 @@ def schedule(st, tasks, now, cfg, limits):
     groups, jobs, bm = st['groups'], st['jobs'], by_master(tasks)
     total = Counter(t['qos'] for t in tasks)
     stall_s = cfg['stall_after_min'] * 60
-    cands = []
+    cands, stalled_groups = [], set()
 
     def end_of(minutes):
         return INF if minutes is None else now + minutes * 60
@@ -176,37 +187,47 @@ def schedule(st, tasks, now, cfg, limits):
     for j in jobs.values():
         P = proj.get(j.get('cls'))
         if j['state'] == 'slurm' and P is not None:
-            pend = []
+            w, pend = j.get('w', 1), []
             for t in bm.get(j['slurm_id'], []):
                 if t['state'] in RUN:
-                    P.add(1, t['end'] or end_of(t['limit']))
+                    P.add(w, t['end'] or end_of(t['limit']))
                 elif t['state'] == 'PENDING' and (t['reason'] not in IDLE or (t['reason'] == 'JobHeldUser' and j.get('held'))):
                     pend.append(t)
+            held = bool(pend) and all(t['reason'] == 'JobHeldUser' for t in pend)
+            stall = bool(pend) and not held and now - j.get('since', now) > stall_s
             if pend and j.get('pinned'):
-                P.add(len(pend), end_of(j['time']))          # --now jobs: counted, never held
+                P.add(len(pend) * w, end_of(j['time']))      # --now jobs: counted, never held
             elif pend:
-                cands.append((j, len(pend), all(t['reason'] == 'JobHeldUser' for t in pend)))
-        elif j['state'] == 'queued' and deps_state(j, jobs, st['finished']) == 'ok':
-            cands.append((j, j['run_units'], None))
+                cands.append((j, len(pend) * w, held, stall))
+            if stall:
+                stalled_groups.add((j['cls'], j['group']))
+        elif j['state'] == 'queued' and j.get('not_before', 0) <= now and deps_state(j, jobs, st['finished']) == 'ok':
+            cands.append((j, j['run_units'], None, False))
 
     cands.sort(key=lambda c: (-prio(c[0], groups), c[0]['state'] != 'slurm', c[0]['seq']))
-    acts, nsub, stalled = [], 0, Counter()
-    for j, units, is_held in cands:
+    acts, nsub, probes = [], 0, Counter()
+    for j, units, held, stall in cands:
         c, end = j.get('cls'), end_of(j['time'])
         P = proj.get(c) or Proj({}, win, bounds)
-        if j['state'] == 'slurm':
-            max_st = int(cfg['max_stalled_frac'] * P.cap(win)) if P.cap(win) < INF else 0
-            stall = (not is_held and now - j.get('since', now) > stall_s and stalled[c] + units <= max_st)
-            if P.fits(units, end, now=not stall):
-                P.add(units, end, now=not stall)
-                stalled[c] += units if stall else 0
-                if is_held:
+        if j['state'] == 'slurm' and stall:
+            cap = P.cap(win)
+            room = probes[c] == 0 or probes[c] + units <= cfg['max_stalled_frac'] * cap
+            if j.get('captured') or (room and P.fits(units, end, now=False)):
+                P.add(units, end, now=False)                  # a probe: counted only at later window changes
+                probes[c] += units
+            else:
+                acts.append(('requeue', j['id']))
+        elif j['state'] == 'slurm':
+            if P.fits(units, end):
+                P.add(units, end)
+                if held:
                     acts.append(('release', j['id']))
-            elif not is_held:
+            elif not held:
                 acts.append(('hold', j['id']))
         else:
             q = j['qos']
-            if nsub >= cfg['submit_per_cycle'] or total[q] + j['n'] > feed_cap(limits.get(q), cfg):
+            if (c, j['group']) in stalled_groups or nsub >= cfg['submit_per_cycle'] \
+                    or total[q] + j['n'] > feed_cap(limits.get(q), cfg):
                 continue
             if P.fits(units, end):
                 P.add(units, end)
@@ -223,6 +244,7 @@ def snapshot(st, tasks, now, cfg, limits):
     qos = defaultdict(lambda: {'total': 0, 'hand': 0})
     cls = {c: {'running': 0, 'pending': 0, 'held': 0, 'cap': cfg['limits'].get(c, {}).get(win)} for c in cfg['classes']}
     grp = defaultdict(Counter)
+    per_job = defaultdict(lambda: {'running': 0, 'pending': 0, 'held': 0, 'reasons': Counter()})
     for t in tasks:
         qos[t['qos']]['total'] += 1
         j = jm_sids.get(t['master'])
@@ -231,8 +253,11 @@ def snapshot(st, tasks, now, cfg, limits):
             continue
         k = 'running' if t['state'] in RUN else 'held' if t['reason'] == 'JobHeldUser' else 'pending'
         grp[j['group']][k] += 1
+        per_job[j['id']][k] += 1
+        if k == 'pending':
+            per_job[j['id']]['reasons'][t['reason']] += 1
         if j.get('cls') in cls:
-            cls[j['cls']][k] += 1
+            cls[j['cls']][k] += j.get('w', 1)
     for j in st['jobs'].values():
         if j['state'] != 'slurm':
             grp[j['group']][j['state']] += j.get('n', 1)
@@ -240,4 +265,7 @@ def snapshot(st, tasks, now, cfg, limits):
         d['limit'] = limits.get(q)
     return dict(time=now, window=win, next=bounds[0] if bounds else None, qos=dict(qos), classes=cls,
                 groups={g: dict(c) for g, c in grp.items()},
+                jobs={i: dict(running=v['running'], pending=v['pending'], held=v['held'],
+                              reason=v['reasons'].most_common(1)[0][0] if v['reasons'] else '')
+                      for i, v in per_job.items()},
                 group_prio={g: max(prio(j, st['groups']) for j in st['jobs'].values() if j['group'] == g) for g in grp})
