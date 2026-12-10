@@ -130,23 +130,27 @@ def deps_state(j, jobs, finished):
     return st
 
 
-def capture(st, tasks, cfg, limits, now):
-    """Adopt hand-submitted jobs of every QOS at capture_at of its limit. Returns the new jm ids."""
+def capture(st, tasks, cfg, limits, now, force=False, match=None, pin=False):
+    """Adopt hand-submitted jobs (of a known class): those of every QOS at capture_at of its limit, or with force all
+    of them (whose name contains `match`, if given). Group = job name, priority capture_prio; pin: counted in the
+    caps but never held. Returns the new jm ids."""
     jm_sids = {j['slurm_id'] for j in st['jobs'].values() if j['state'] == 'slurm'}
     total = Counter(t['qos'] for t in tasks)
     new = []
     for sid, ts in by_master(tasks).items():
         q, L = ts[0]['qos'], limits.get(ts[0]['qos'])
         cls = classify(ts[0]['partition'], cfg)
-        if sid in jm_sids or cls is None or L is None or total[q] < cfg['capture_at'] * L:
+        if sid in jm_sids or cls is None or (match and match not in ts[0]['name']):
+            continue
+        if not force and (L is None or total[q] < cfg['capture_at'] * L):
             continue
         st['seq'] += 1
         jid = str(st['seq'])
         w = weight(cls, ts[0], cfg)
-        st['jobs'][jid] = dict(id=jid, seq=st['seq'], group='captured', name=ts[0]['name'], state='slurm',
+        st['jobs'][jid] = dict(id=jid, seq=st['seq'], group=ts[0]['name'], name=ts[0]['name'], state='slurm',
                                slurm_id=sid, cls=cls, qos=q, n=len(ts), w=w, run_units=len(ts) * w,
                                time=ts[0]['limit'], part=ts[0]['partition'], gpus=ts[0]['gpus'],
-                               prio=cfg['capture_prio'], captured=True, since=now, submitted=now)
+                               prio=cfg['capture_prio'], captured=True, pinned=pin, since=now, submitted=now)
         new.append(jid)
     return new
 
@@ -255,13 +259,19 @@ def snapshot(st, tasks, now, cfg, limits):
     cls = {c: {'running': 0, 'pending': 0, 'held': 0, 'cap': cfg['limits'].get(c, {}).get(win)} for c in cfg['classes']}
     grp = defaultdict(Counter)
     per_job = defaultdict(lambda: {'running': 0, 'pending': 0, 'held': 0, 'reasons': Counter()})
+    hand = {}
     for t in tasks:
         qos[t['qos']]['total'] += 1
         j = jm_sids.get(t['master'])
+        k = 'running' if t['state'] in RUN else 'held' if t['reason'] == 'JobHeldUser' else 'pending'
         if j is None:
             qos[t['qos']]['hand'] += 1
+            h = hand.setdefault(t['master'], dict(name=t['name'], part=t['partition'], gpus=t['gpus'], limit=t['limit'],
+                                                  running=0, pending=0, held=0, reasons=Counter()))
+            h[k] += 1
+            if k == 'pending':
+                h['reasons'][t['reason']] += 1
             continue
-        k = 'running' if t['state'] in RUN else 'held' if t['reason'] == 'JobHeldUser' else 'pending'
         grp[j['group']][k] += 1
         per_job[j['id']][k] += 1
         if k == 'pending':
@@ -278,6 +288,8 @@ def snapshot(st, tasks, now, cfg, limits):
             v[k] = round(v[k], 2)
     return dict(time=now, window=win, next=bounds[0] if bounds else None, qos=dict(qos), classes=cls,
                 groups={g: dict(c) for g, c in grp.items()},
+                hand={i: dict(h, reasons=None, reason=h['reasons'].most_common(1)[0][0] if h['reasons'] else '')
+                      for i, h in hand.items()},
                 jobs={i: dict(running=v['running'], pending=v['pending'], held=v['held'],
                               reason=v['reasons'].most_common(1)[0][0] if v['reasons'] else '')
                       for i, v in per_job.items()},

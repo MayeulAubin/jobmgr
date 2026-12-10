@@ -430,10 +430,43 @@ def cmd_daemon(argv):
         time.sleep(cfg['period'])
 
 
+def cmd_capture(argv):
+    """jm capture [--pin] [--dry-run] [NAME]: adopt your queued jobs that jm does not manage yet (on a partition of a
+    known class; NAME: only jobs whose name contains it). They become jm jobs (group = job name, priority
+    capture_prio) and count in the running caps; pending ones that do not fit get held, unless --pin (counted, never
+    held). --dry-run: show what would be captured and held."""
+    dry, pin = '--dry-run' in argv, '--pin' in argv
+    match = next((a for a in argv if not a.startswith('-')), None)
+    cfg, now = config(), time.time()
+    with locked():
+        st = load()
+        tasks = slurm.squeue(USER)
+        limits = limits_of(cfg)
+        new = sched.capture(st, tasks, cfg, limits, now, force=True, match=match, pin=pin)
+        acts = sched.schedule(st, tasks, now, cfg, limits)
+        by = {}
+        for i in new:
+            by.setdefault(st['jobs'][i]['group'], []).append(st['jobs'][i]['slurm_id'])
+        for g, sids in sorted(by.items()):
+            print(f'{"would capture" if dry else "captured"} {g}: {" ".join(sids)}')
+        for a, i in acts:
+            if a == 'hold' and i in new:
+                print(f'  {"would be" if dry else "will be"} held by the next cycle: {st["jobs"][i]["name"]} '
+                      f'{st["jobs"][i]["slurm_id"]} (does not fit the {st["jobs"][i]["cls"]} cap)')
+        if not new:
+            print('nothing to capture')
+        if not dry:
+            save(st)
+    return 0
+
+
 def cmd_start(argv):
+    """jm start [--capture [--pin] [NAME]]: submit the daemon (--capture: first adopt the existing jobs, see capture)"""
     sq = slurm.run(['squeue', '-u', USER, '-h', '-n', 'jm_daemon', '-o', '%i %T']).stdout.split()
     if sq:
         print(f'jm daemon already queued: {" ".join(sq)}'); return 1
+    if '--capture' in argv:
+        cmd_capture([a for a in argv if a != '--capture'])
     print(f'jm daemon submitted: {start_daemon(config())}')
     return 0
 
@@ -533,7 +566,7 @@ def job_rows(d):
             q['wait'] += bool(j.get('not_before') and j['not_before'] > now)
             continue
         v = live.get(j['id'], {})
-        mark = '*' if j.get('pinned') else 'c' if j.get('captured') else ''
+        mark = ('c' if j.get('captured') else '') + ('*' if j.get('pinned') else '')
         if j['state'] == 'slurm':
             stt = 'RUN' if v.get('running') else 'HELD' if v.get('held') else 'PEND'
             info = v.get('reason', '')
@@ -554,7 +587,14 @@ def job_rows(d):
                          st='QUEUED', slurm=f'{len(ids)} jobs', prio=f'{q["prio"]:g}', R='', P='', H='', tasks=q['n'],
                          gpu=q.get('gpus') or '', unit=f'{q.get("w") or 1:g}', part=q.get('part') or '', limit=mins(q['time']),
                          age=ago(now, q.get('queued')), info=' '.join(info)))
-    return sorted(rows, key=lambda r: (r['order'], -float(r['prio']), r['group'], str(r['id'])))
+    for sid, h in ((d.get('snap') or {}).get('hand') or {}).items():
+        st = 'RUN' if h['running'] else 'HELD' if h['held'] else 'PEND'
+        rows.append(dict(order=3, id='-', group='(hand)', name=h['name'], st=st + 'h', slurm=sid, prio='-',
+                         R=h['running'], P=h['pending'], H=h['held'], tasks=h['running'] + h['pending'] + h['held'],
+                         gpu=h['gpus'] or '', unit='', part=h['part'], limit=mins(h['limit']), age='',
+                         info=h['reason']))
+    return sorted(rows, key=lambda r: (r['order'], -float(r['prio']) if r['prio'] != '-' else 0, r['group'],
+                                       r['name'], str(r['id'])))
 
 
 # (key, header, drop rank: higher is dropped first when too wide, 0 never; flexible width)
@@ -607,7 +647,8 @@ def render(d, width=120, height=None):
             keep = max(2, height - len(out) - 3)
             lines = lines[:keep] + [f'... {len(lines) - keep} more rows (jm status --all, jm ls -a)']
         out += [''] + lines
-    out.append('* = --now job, c = captured; R/P/H = running/pending/held tasks; UNIT = cap units per task')
+    out.append('* = --now job or pinned, c = captured, h = not managed by jm (counts in the submit budget only); '
+               'R/P/H = running/pending/held tasks; UNIT = cap units per task')
     return '\n'.join(out)
 
 
@@ -634,6 +675,7 @@ def cmd_status(argv):
 
 
 COMMANDS = {'submit': cmd_submit, 'ls': cmd_ls, 'status': cmd_status, 'cancel': cmd_cancel, 'prio': cmd_prio,
+            'capture': cmd_capture,
             'cycle': cmd_cycle, 'daemon': cmd_daemon, 'start': cmd_start, 'stop': cmd_stop}
 
 

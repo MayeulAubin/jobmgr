@@ -23,7 +23,8 @@ git clone git@github.com:MayeulAubin/jobmgr.git ~/jobmgr && export PATH=~/jobmgr
 ```
 Install it on your laptop too if you want `jm status <cluster>` there (it only needs ssh access).
 
-Then write `~/.jm/config.json` (below), check one pass with `jm cycle --dry-run`, and start the daemon: `jm start`.
+Then write `~/.jm/config.json` (below), check one pass with `jm cycle --dry-run`, and start the daemon: `jm start`
+(`jm start --capture` to put the jobs already in your queue under jm too).
 
 ## Commands
 
@@ -34,7 +35,8 @@ jm status [HOST] [--all] [--json]      # table sized to the terminal; HOST: over
 jm ls [-a] [GROUP]                     # jm jobs (-a: finished ones too)
 jm prio ID[,ID..]|group:NAME N         # group:NAME sets the group default
 jm cancel ID[,ID..]|group:NAME
-jm start | jm stop                     # submit / cancel the daemon
+jm capture [--pin] [--dry-run] [NAME]  # adopt jobs you submitted without jm (see below)
+jm start [--capture [--pin]] | jm stop # submit / cancel the daemon (--capture: adopt the existing jobs first)
 jm cycle [--dry-run]                   # one scheduling pass by hand (--dry-run: print what it would do)
 ```
 
@@ -58,6 +60,12 @@ jobs you did not submit through jm): the jm queue is fed up to `1 - hand_room - 
 `capture_at` (99 %), jm *captures* your hand-submitted jobs (group `captured`, priority `capture_prio`: they are jm
 jobs from then on, counted in the caps) and sends its own lowest-priority pending jobs back to its queue until the
 QOS is at 90 % again. Jobs you held yourself are never released by jm.
+
+**Capturing existing jobs**: `jm capture` adopts every queued job of yours that jm does not manage yet (on a
+partition of a known class; `NAME`: only jobs whose name contains it): group = job name, priority `capture_prio`.
+From then on they count in the running caps, and their pending tasks that do not fit are held; with `--pin` they
+count but are never held. `--dry-run` lists what would be captured and held. Jobs jm does not manage still appear in
+`jm status` (state suffix `h`); they count in the submit budget only.
 
 **Running caps** (`limits`, per class and window, jm jobs only): at every cycle the queue is walked in priority order
 and each job that fits is submitted. A job fits if the cap holds now *and* at every later window change before its

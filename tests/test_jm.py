@@ -155,9 +155,25 @@ class Scheduling(unittest.TestCase):
         st = st_of(*mine)
         new = sched.capture(st, tasks, CFG, {'gpu': 10}, now)
         self.assertEqual([st['jobs'][i]['slurm_id'] for i in new], ['h1'])
+        self.assertEqual(st['jobs'][new[0]]['group'], 'x')                # group = job name
         self.assertEqual(st['jobs'][new[0]]['prio'], 1000)
         ev = sched.overflow_evictions(st, tasks, CFG, {'gpu': 10})
         self.assertEqual([j['id'] for j in ev], ['0'])        # 10 -> 9 = (1 - hand_room) * 10
+
+
+    def test_capture_all(self):
+        """Forced capture adopts every hand job of a known class, below the threshold too; --pin never holds."""
+        now = ts(0, 12)
+        tasks = [task('h1', 'RUNNING', end=now + 3600), task('h2'), task('h3', part='other')]
+        st = st_of()
+        self.assertEqual(sched.capture(st, tasks, CFG, {'gpu': 100}, now), [])
+        new = sched.capture(st, tasks, CFG, {'gpu': 100}, now, force=True)
+        self.assertEqual(sorted(st['jobs'][i]['slurm_id'] for i in new), ['h1', 'h2'])
+        cfg = dict(CFG, limits={'gpu': {'day': 1}})
+        self.assertEqual(sched.schedule(st, tasks, now, cfg, {'gpu': 100}), [('hold', new[1])])
+        st2 = st_of()
+        sched.capture(st2, tasks, CFG, {'gpu': 100}, now, force=True, pin=True)
+        self.assertEqual(sched.schedule(st2, tasks, now, cfg, {'gpu': 100}), [])
 
 
 class EndToEnd(unittest.TestCase):
@@ -206,10 +222,14 @@ class EndToEnd(unittest.TestCase):
         p = self.jm('submit', '--now', '--wait', '1', '--', '--parsable', 'job.sh')
         self.assertTrue(p.stdout.strip().isdigit(), p.stdout + p.stderr)
         self.assertEqual(sum(1 for j in self.slurm()['jobs'].values() if j['qos'] == 'gpu'), 9)
+        self.jm('cycle')
         out = self.jm('status').stdout
         self.assertIn('QUEUED', out)
         self.assertIn('RUN', out.replace('PEND', 'RUN'))
         self.assertIn('shA', self.jm('ls').stdout)
+        self.assertIn('PENDh', out)                                  # hand jobs listed
+        self.assertIn('captured x: ', self.jm('capture').stdout)
+        self.assertNotIn('PENDh', self.jm('cycle', '--dry-run').stdout)
 
 
 if __name__ == '__main__':
