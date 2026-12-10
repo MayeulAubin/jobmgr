@@ -593,8 +593,24 @@ def job_rows(d):
                          R=h['running'], P=h['pending'], H=h['held'], tasks=h['running'] + h['pending'] + h['held'],
                          gpu=h['gpus'] or '', unit='', part=h['part'], limit=mins(h['limit']), age='',
                          info=h['reason']))
-    return sorted(rows, key=lambda r: (r['order'], -float(r['prio']) if r['prio'] != '-' else 0, r['group'],
-                                       r['name'], str(r['id'])))
+    merged = {}                                  # jobs with the same group, name, state, priority: one row
+    for r in rows:
+        k = (r['order'], r['group'], r['name'], r['st'], r['prio'], r['part'])
+        m = merged.get(k)
+        if m is None:
+            merged[k] = dict(r, nj=1, ids=[r['id']])
+            continue
+        m['nj'] += 1; m['ids'].append(r['id'])
+        for c in ('R', 'P', 'H', 'tasks'):
+            m[c] = (m[c] or 0) + (r[c] or 0)
+        m['info'] = m['info'] or r['info']
+    for m in merged.values():
+        if m['nj'] > 1:
+            m['slurm'] = f'{m["nj"]} jobs'
+            ids = sorted(int(i) for i in m['ids'] if str(i).isdigit())
+            m['id'] = f'{ids[0]}..{ids[-1]}' if ids else '-'
+    return sorted(merged.values(), key=lambda r: (r['order'], -float(r['prio']) if r['prio'] != '-' else 0,
+                                                  r['group'], r['name'], r['st'], str(r['id'])))
 
 
 # (key, header, drop rank: higher is dropped first when too wide, 0 never; flexible width)
