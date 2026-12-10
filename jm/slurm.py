@@ -208,6 +208,7 @@ def parse_usage(out):
         if len(f) < 8:
             continue
         _, part, cs, am, m, gres, gused, state = f[:8]
+        part = part.rstrip('*')                   # sinfo marks the default partition
         p = parts.setdefault(part, dict(nodes=0, full=0, mixed=0, idle=0, other=0, cpus_used=0, cpus=0,
                                         mem_used_gb=0.0, mem_gb=0.0, gpus_used=0, gpus=0))
         a, _, o, t = (int(x) if x.isdigit() else 0 for x in cs.split('/'))

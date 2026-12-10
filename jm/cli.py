@@ -32,6 +32,7 @@ DEFAULTS = {
     'now_reserve': 0.05,           # further fraction kept free from queue feeding for `submit --now`
     'capture_at': 0.99,            # capture hand jobs when a QOS reaches this fraction of its limit
     'capture_prio': 1000,
+    'auto_capture': False,         # adopt every job submitted without jm at each cycle (jm as the only master)
     'now_prio': 500,               # default priority of `submit --now` jobs (only matters for what they may evict)
     'stall_after_min': 20,         # pending longer than this (waiting for resources) = stalled
     'max_stalled_frac': 0.25,      # stalled jobs kept in Slurm as probes, as a fraction of the cap (min one job)
@@ -305,7 +306,7 @@ def cycle(cfg, dry=False):
         limits = limits_of(cfg)
         tasks = slurm.squeue(USER)
         reconcile(st, tasks, now)
-        cap = sched.capture(st, tasks, cfg, limits, now)
+        cap = sched.capture(st, tasks, cfg, limits, now, force=cfg['auto_capture'])
         if cap:
             names = sorted({st['jobs'][i]['name'] for i in cap})
             notes.append((f'captured {len(cap)} hand-submitted jobs', ' '.join(names)))

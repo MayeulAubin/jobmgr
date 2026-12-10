@@ -74,7 +74,7 @@ class Parsing(unittest.TestCase):
         out = ('n1  gpu_v100  20/4/0/24  180224  191000  gpu:v100:4(S:0-1)  gpu:v100:3(IDX:0-2)  mix\n'
                'n2  gpu_v100  24/0/0/24  191000  191000  gpu:v100:4(S:0-1)  gpu:v100:4(IDX:0-3)  alloc\n'
                'n3  gpu_v100  0/0/24/24  0       191000  gpu:v100:4(S:0-1)  gpu:v100:0(IDX:N/A)  drain*\n'
-               'n4  htc       0/64/0/64  0       192000  (null)             gpu:0                idle\n')
+               'n4  htc*      0/64/0/64  0       192000  (null)             gpu:0                idle\n')
         u = slurm.parse_usage(out)
         g = u['gpu_v100']
         self.assertEqual((g['nodes'], g['full'], g['mixed'], g['other'], g['cpus_used'], g['cpus'], g['gpus_used'],

@@ -67,7 +67,9 @@ From then on they count in the running caps, and their pending tasks that do not
 count but are never held. Jobs you held yourself stay held unless `--holds`: jm then takes the hold over and releases
 them when they fit (this replaces any script of yours that holds and releases jobs by the clock). `--dry-run` lists
 what would be captured and done. Jobs jm does not manage still appear in
-`jm status` (state suffix `h`); they count in the submit budget only.
+`jm status` (state suffix `h`); they count in the submit budget only. With `"auto_capture": true` the daemon
+captures every new job at each cycle, whoever submitted it (scripts calling plain `sbatch` included): jm is then the
+only master of your queue.
 
 **Running caps** (`limits`, per class and window, jm jobs only): at every cycle the queue is walked in priority order
 and each job that fits is submitted. A job fits if the cap holds now *and* at every later window change before its
@@ -112,7 +114,7 @@ Re-read at every cycle. Every key is optional (defaults in `jm/cli.py`, `DEFAULT
 | `night`, `weekend` | night = [start hour, end hour] (`[20, 7]`); weekend = [[weekday, hour], [weekday, hour]], Monday = 0 (Friday night start -> Monday night end). Windows change on whole hours. |
 | `limits` | class -> window (`day`, `night`, `weekend`) -> cap in the class's units; absent = no cap. |
 | `submit_limits` | QOS -> submit limit, overriding `sacctmgr` (useful when the limit is per account or not visible). |
-| `hand_room`, `now_reserve`, `capture_at`, `capture_prio` | budget fractions and capture (0.10, 0.05, 0.99, 1000). |
+| `hand_room`, `now_reserve`, `capture_at`, `capture_prio`, `auto_capture` | budget fractions and capture (0.10, 0.05, 0.99, 1000, false). |
 | `stall_after_min`, `max_stalled_frac`, `stall_backoff_min` | backfilling (20, 0.25, 60). |
 | `array_chunk`, `submit_per_cycle`, `default_time_min`, `retries`, `period` | (20, 50, 60, 0, 60 s) |
 | `daemon` | `partition`, `qos`, `account`, `time`, `mem` of the daemon job; it resubmits itself (afterany) after `max_runtime_h`. |
