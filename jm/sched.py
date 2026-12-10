@@ -20,6 +20,7 @@ cap. The cap can be exceeded by at most the probes, if they start. Pending jm jo
 from __future__ import annotations
 
 import datetime as dt
+import re
 from collections import Counter, defaultdict
 
 INF = float('inf')
@@ -106,9 +107,19 @@ def weight(cls, res, cfg):
 
 
 def prio(j, groups):
+    """A job's own priority, else its group's (config `groups`), else its default (capture_prio for captured jobs)."""
     if j.get('prio') is not None:
         return j['prio']
-    return groups.get(j.get('group'), {}).get('prio', 0)
+    g = groups.get(j.get('group'), {}).get('prio')
+    return j.get('prio_default', 0) if g is None else g
+
+
+def group_for(name, cmd, cfg):
+    """First config group whose `match` regex is found in "<job name> <command>", else None."""
+    for g, d in cfg.get('groups', {}).items():
+        if d.get('match') and re.search(d['match'], f'{name} {cmd or ""}'):
+            return g
+    return None
 
 
 def feed_cap(limit, cfg):
@@ -149,30 +160,33 @@ def capture(st, tasks, cfg, limits, now, force=False, match=None, pin=False, hol
         st['seq'] += 1
         jid = str(st['seq'])
         w = weight(cls, ts[0], cfg)
-        st['jobs'][jid] = dict(id=jid, seq=st['seq'], group=ts[0]['name'], name=ts[0]['name'], state='slurm',
+        st['jobs'][jid] = dict(id=jid, seq=st['seq'], group=group_for(ts[0]['name'], ts[0]['cmd'], cfg) or ts[0]['name'],
+                               name=ts[0]['name'], cmd=ts[0]['cmd'], state='slurm',
                                slurm_id=sid, cls=cls, qos=q, n=len(ts), w=w, run_units=len(ts) * w,
                                time=ts[0]['limit'], part=ts[0]['partition'], gpus=ts[0]['gpus'],
-                               prio=cfg['capture_prio'], captured=True, pinned=pin, since=now, submitted=now,
+                               prio=None, prio_default=cfg['capture_prio'], captured=True, pinned=pin, since=now,
+                               submitted=now,
                                held=holds and any(t['reason'] == 'JobHeldUser' for t in ts),
                                user_throttle=(throttles or {}).get(sid))
         new.append(jid)
     return new
 
 
-def evictable(st, tasks, qos, below=INF):
-    """jm jobs of `qos` that are wholly pending in Slurm and can go back to the jm queue: lowest priority first."""
+def evictable(st, tasks, qos, groups, below=INF):
+    """jm jobs of `qos` that are wholly pending in Slurm and can go back to the jm queue: lowest priority first.
+    Not: captured jobs (jm cannot resubmit them), --now jobs (the caller holds their Slurm id), pinned jobs."""
     bm = by_master(tasks)
     out = [j for j in st['jobs'].values()
            if j['state'] == 'slurm' and j['qos'] == qos and not j.get('pinned') and not j.get('captured')
-           and prio(j, st['groups']) < below and bm.get(j['slurm_id'])
+           and not j.get('fixed') and prio(j, groups) < below and bm.get(j['slurm_id'])
            and all(t['state'] == 'PENDING' for t in bm[j['slurm_id']])]
-    return sorted(out, key=lambda j: (prio(j, st['groups']), -j['seq']))
+    return sorted(out, key=lambda j: (prio(j, groups), -j['seq']))
 
 
 def to_evict(st, tasks, cfg, limits, qos, need, below=INF):
     """Smallest prefix of evictable jobs freeing >= need submit slots, or [] if impossible."""
     bm, out, freed = by_master(tasks), [], 0
-    for j in evictable(st, tasks, qos, below):
+    for j in evictable(st, tasks, qos, cfg['groups'], below):
         if freed >= need:
             break
         out.append(j); freed += len(bm[j['slurm_id']])
@@ -185,7 +199,7 @@ def overflow_evictions(st, tasks, cfg, limits):
     for q, n in Counter(t['qos'] for t in tasks).items():
         L = limits.get(q)
         if L is not None and n >= cfg['capture_at'] * L:
-            out += to_evict(st, tasks, cfg, limits, q, n - now_cap(L, cfg)) or evictable(st, tasks, q)
+            out += to_evict(st, tasks, cfg, limits, q, n - now_cap(L, cfg)) or evictable(st, tasks, q, cfg['groups'])
     return out
 
 
@@ -196,7 +210,7 @@ def schedule(st, tasks, now, cfg, limits):
     nowd = dt.datetime.fromtimestamp(now)
     win, bounds = window(nowd, cfg['night'], cfg['weekend']), boundaries(nowd, cfg['night'], cfg['weekend'])
     proj = {c: Proj(cfg['limits'].get(c), win, bounds) for c in cfg['classes']}
-    groups, jobs, bm = st['groups'], st['jobs'], by_master(tasks)
+    groups, jobs, bm = cfg['groups'], st['jobs'], by_master(tasks)
     total = Counter(t['qos'] for t in tasks)
     stall_s = cfg['stall_after_min'] * 60
     cands, stalled_groups = [], set()
@@ -222,7 +236,7 @@ def schedule(st, tasks, now, cfg, limits):
                 continue
             stall = bool(pend) and not held and now - j.get('since', now) > stall_s
             if pend and j.get('pinned'):
-                P.add(len(pend) * w, end_of(j['time']))      # --now jobs: counted, never held
+                P.add(len(pend) * w, end_of(j['time']))      # pinned (capture --pin): counted, never held
             elif pend:
                 cands.append((j, len(pend) * w, held, stall))
             if stall:
@@ -256,7 +270,7 @@ def schedule(st, tasks, now, cfg, limits):
         elif j['state'] == 'slurm' and stall:
             cap = P.cap(win)
             room = probes[c] == 0 or probes[c] + units <= cfg['max_stalled_frac'] * cap
-            if j.get('captured') or (room and P.fits(units, end, now=False)):
+            if j.get('captured') or j.get('fixed') or (room and P.fits(units, end, now=False)):
                 P.add(units, end, now=False)                  # a probe: counted only at later window changes
                 probes[c] += units
             else:
@@ -331,4 +345,4 @@ def snapshot(st, tasks, now, cfg, limits, usage=None):
                 jobs={i: dict(running=v['running'], pending=v['pending'], held=v['held'],
                               reason=v['reasons'].most_common(1)[0][0] if v['reasons'] else '')
                       for i, v in per_job.items()},
-                group_prio={g: max(prio(j, st['groups']) for j in st['jobs'].values() if j['group'] == g) for g in grp})
+                group_prio={g: max(prio(j, cfg['groups']) for j in st['jobs'].values() if j['group'] == g) for g in grp})

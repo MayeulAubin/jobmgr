@@ -31,7 +31,8 @@ DEFAULTS = {
     'hand_room': 0.10,             # fraction of each submit limit left to hand-submitted jobs
     'now_reserve': 0.05,           # further fraction kept free from queue feeding for `submit --now`
     'capture_at': 0.99,            # capture hand jobs when a QOS reaches this fraction of its limit
-    'capture_prio': 1000,
+    'groups': {},                  # {group: {prio: n, match: regex on "<job name> <command>"}}
+    'capture_prio': 1000,          # captured jobs whose group has no priority
     'auto_capture': False,         # adopt every job submitted without jm at each cycle (jm as the only master)
     'now_prio': 500,               # default priority of `submit --now` jobs (only matters for what they may evict)
     'stall_after_min': 20,         # pending longer than this (waiting for resources) = stalled
@@ -127,7 +128,10 @@ def new_jobs(st, cfg, args, cwd, group=None, prio=None, after=(), retries=None, 
     spec = slurm.job_spec(args, cwd)
     cls = sched.classify(spec.get('partition', ''), cfg)
     qos = spec.get('qos') or cfg['classes'].get(cls, {}).get('qos', 'normal')
-    name = spec.get('job-name') or (Path(slurm.split_args(args)[1][0]).name if slurm.split_args(args)[1] else 'wrap')
+    rest = slurm.split_args(args)[1]
+    name = spec.get('job-name') or (Path(rest[0]).name if rest else 'wrap')
+    cmd = str(Path(cwd, rest[0])) if rest else ''
+    group = group or sched.group_for(name, cmd, cfg) or name
     t = slurm.parse_time(spec['time']) if spec.get('time') else cfg['default_time_min']
     res = slurm.resources(spec)
     w = sched.weight(cls, res, cfg)
@@ -144,7 +148,7 @@ def new_jobs(st, cfg, args, cwd, group=None, prio=None, after=(), retries=None, 
         jid = str(st['seq'])
         n = len(slurm.array_ids(a)) if a else 1
         thr = slurm.array_throttle(a) if a else None
-        st['jobs'][jid] = dict(id=jid, seq=st['seq'], group=group or name, name=name, state='queued', slurm_id=None,
+        st['jobs'][jid] = dict(id=jid, seq=st['seq'], group=group, name=name, cmd=cmd, state='queued', slurm_id=None,
                                cls=cls, part=spec.get('partition', ''), qos=qos, n=n, w=w, gpus=res['gpus'],
                                run_units=min(n, thr or n) * w, time=t, prio=prio,
                                after=list(after), retries=cfg['retries'] if retries is None else retries,
@@ -225,11 +229,11 @@ def submit_now(cfg, args, cwd, o):
             tasks = slurm.squeue(USER)
             [jid] = new_jobs(st, cfg, args, cwd, o['group'], o['prio'], (), 0, chunk=False)
             j = st['jobs'][jid]
-            j.update(pinned=True, env=None, prio=cfg['now_prio'] if o['prio'] is None else o['prio'])
+            j.update(fixed=True, env=None, prio=o['prio'], prio_default=cfg['now_prio'])
             q = j['qos']
             used = sum(t['qos'] == q for t in tasks)
             need = used + j['n'] - sched.now_cap(limits.get(q), cfg)
-            ev = sched.to_evict(st, tasks, cfg, limits, q, need, below=sched.prio(j, st['groups'])) if need > 0 else []
+            ev = sched.to_evict(st, tasks, cfg, limits, q, need, below=sched.prio(j, cfg['groups'])) if need > 0 else []
             if need <= 0 or ev:
                 for e in ev:
                     evict(st, e)
@@ -538,11 +542,17 @@ def cmd_cancel(argv):
 
 
 def cmd_prio(argv):
-    """jm prio ID[,ID..]|group:NAME N   (group:NAME sets the group default; jobs without their own prio follow it)"""
+    """jm prio ID[,ID..]|group:NAME N   (group:NAME sets the group priority in config.json; jobs without their own
+    priority follow it)"""
     with locked():
         st = load()
         if argv[0].startswith('group:'):
-            st['groups'].setdefault(argv[0][6:], {})['prio'] = float(argv[1])
+            p = HOME / 'config.json'
+            user = json.loads(p.read_text()) if p.exists() else {}
+            user.setdefault('groups', {}).setdefault(argv[0][6:], {})['prio'] = float(argv[1])
+            tmp = HOME / f'.config.json.{os.getpid()}'
+            tmp.write_text(json.dumps(user, indent=1) + '\n')
+            os.replace(tmp, p)
         else:
             for j in targets(st, argv[0]):
                 j['prio'] = float(argv[1])
@@ -552,23 +562,24 @@ def cmd_prio(argv):
 
 def cmd_ls(argv):
     """jm ls [-a] [group]   (-a: finished jobs too)"""
-    st = load()
+    st, groups = load(), config()['groups']
     allj = '-a' in argv
     g = [a for a in argv if a != '-a']
     rows = [j for j in st['jobs'].values() if (allj or j['state'] in ('queued', 'slurm')) and (not g or j['group'] == g[0])]
     print(f'{"id":>6} {"group":<16} {"name":<20} {"state":<9} {"slurm":<12} {"prio":>6} {"tasks":>5} {"time":>6}')
-    for j in sorted(rows, key=lambda j: (-sched.prio(j, st['groups']), j['seq'])):
-        st_ = j['state'] + ('/held' if j.get('held') else '') + ('*' if j.get('pinned') else '')
+    for j in sorted(rows, key=lambda j: (-sched.prio(j, groups), j['seq'])):
+        st_ = j['state'] + ('/held' if j.get('held') else '') + ('*' if j.get('pinned') or j.get('fixed') else '')
         print(f'{j["id"]:>6} {j["group"][:16]:<16} {j["name"][:20]:<20} {st_:<9} {j.get("slurm_id") or "-":<12} '
-              f'{sched.prio(j, st["groups"]):>6g} {j["n"]:>5} {j["time"] or "inf":>6}')
+              f'{sched.prio(j, groups):>6g} {j["n"]:>5} {j["time"] or "inf":>6}')
     return 0
 
 
 def status_data():
     st, now = load(), time.time()
-    keep = ('id', 'group', 'name', 'state', 'slurm_id', 'n', 'w', 'gpus', 'cls', 'part', 'time', 'held', 'pinned', 'captured',
+    keep = ('id', 'group', 'name', 'state', 'slurm_id', 'n', 'w', 'gpus', 'cls', 'part', 'time', 'held', 'pinned', 'fixed',
+            'captured',
             'submitted', 'queued', 'ended', 'not_before', 'after', 'error', 'slurm_states')
-    jobs = [dict({k: j.get(k) for k in keep}, prio=sched.prio(j, st['groups'])) for j in st['jobs'].values()
+    jobs = [dict({k: j.get(k) for k in keep}, prio=sched.prio(j, config()['groups'])) for j in st['jobs'].values()
             if j['state'] in ('queued', 'slurm') or now - (j.get('ended') or 0) < 86400]
     return dict(home=str(HOME), host=os.uname().nodename, now=now, daemon=st.get('daemon'), snap=st.get('snap'),
                 jobs=jobs)
@@ -596,7 +607,7 @@ def job_rows(d):
             q['wait'] += bool(j.get('not_before') and j['not_before'] > now)
             continue
         v = live.get(j['id'], {})
-        mark = ('c' if j.get('captured') else '') + ('*' if j.get('pinned') else '')
+        mark = ('c' if j.get('captured') else '') + ('*' if j.get('pinned') or j.get('fixed') else '')
         if j['state'] == 'slurm':
             stt = 'RUN' if v.get('running') else 'HELD' if v.get('held') else 'PEND'
             info = v.get('reason', '')
@@ -705,7 +716,7 @@ def render(d, width=120, height=None):
             keep = max(2, height - len(out) - 3)
             lines = lines[:keep] + [f'... {len(lines) - keep} more rows (jm status --all, jm ls -a)']
         out += [''] + lines
-    out.append('* = --now job or pinned, c = captured, h = not managed by jm (counts in the submit budget only); '
+    out.append('* = --now or pinned job, c = captured, h = not managed by jm (counts in the submit budget only); '
                'R/P/H = running/pending/held tasks; UNIT/TASK = weight of one task in its cap unit '
                '(nodes: largest of its CPU, memory, GPU shares of a node)')
     return '\n'.join(out)

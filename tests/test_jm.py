@@ -14,7 +14,7 @@ from jm import sched, slurm  # noqa: E402
 CFG = {'night': [20, 5], 'weekend': [[5, 0], [0, 5]], 'limits': {'gpu': {'day': 4, 'night': 12, 'weekend': 12}},
        'classes': {'gpu': {'partitions': ['gpu_v100'], 'qos': 'gpu', 'count': 'gpus'}, 'htc': {'partitions': ['htc'], 'qos': 'normal'}},
        'hand_room': 0.1, 'now_reserve': 0.05, 'capture_at': 0.99, 'capture_prio': 1000, 'stall_after_min': 20,
-       'max_stalled_frac': 0.25, 'submit_per_cycle': 50}
+       'max_stalled_frac': 0.25, 'submit_per_cycle': 50, 'groups': {}}
 WED = dt.datetime(2026, 12, 9)          # a Wednesday
 
 
@@ -191,7 +191,8 @@ class Scheduling(unittest.TestCase):
         new = sched.capture(st, tasks, CFG, {'gpu': 10}, now)
         self.assertEqual([st['jobs'][i]['slurm_id'] for i in new], ['h1'])
         self.assertEqual(st['jobs'][new[0]]['group'], 'x')                # group = job name
-        self.assertEqual(st['jobs'][new[0]]['prio'], 1000)
+        self.assertEqual(sched.prio(st['jobs'][new[0]], {}), 1000)                 # no group priority: capture_prio
+        self.assertEqual(sched.prio(st['jobs'][new[0]], {'x': {'prio': 80}}), 80)  # the group's wins
         ev = sched.overflow_evictions(st, tasks, CFG, {'gpu': 10})
         self.assertEqual([j['id'] for j in ev], ['0'])        # 10 -> 9 = (1 - hand_room) * 10
 
@@ -210,6 +211,25 @@ class Scheduling(unittest.TestCase):
         sched.capture(st2, tasks, CFG, {'gpu': 100}, now, force=True, pin=True)
         self.assertEqual(sched.schedule(st2, tasks, now, cfg, {'gpu': 100}), [])
 
+
+    def test_group_rules(self):
+        """Captured jobs join the first group whose regex matches name or command, and follow its priority;
+        a --now job (fixed) is held like the others but never evicted."""
+        now = ts(0, 12)
+        cfg = dict(CFG, groups={'lulo1024': {'prio': 85, 'match': '^lulo1024_|b11g_scola_1024/'},
+                                'step': {'prio': 100, 'match': '^fp_hs_step'}},
+                   limits={'gpu': {'day': 1}})
+        tasks = [dict(task('a'), name='tl_net_02', cmd='/sps/b11g_scola_1024/samples/slurm/net_02.sh'),
+                 dict(task('b'), name='fp_hs_stepd2a'), dict(task('c'), name='other')]
+        st = st_of()
+        new = sched.capture(st, tasks, cfg, {'gpu': 100}, now, force=True)
+        js = [st['jobs'][i] for i in new]
+        self.assertEqual([j['group'] for j in js], ['lulo1024', 'step', 'other'])
+        self.assertEqual([sched.prio(j, cfg['groups']) for j in js], [85, 100, 1000])
+        acts = sched.schedule(st, tasks, now, cfg, {'gpu': 100})
+        self.assertEqual(sorted(a for a, _ in acts), ['hold', 'hold'])          # cap 1: the 1000 one fits
+        f = job(9, 'slurm', sid='9', fixed=True, since=now)
+        self.assertEqual(sched.evictable(st_of(f), [task('9')], 'gpu', {}), [])
 
     def test_array_partial_release(self):
         """A captured held array of 10 tasks (0.25 node each) with a 2-node cap: throttle 8, then release; its own

@@ -43,9 +43,12 @@ jm cycle [--dry-run]                   # one scheduling pass by hand (--dry-run:
 `jm submit` takes the same arguments as `sbatch` (the script's `#SBATCH` lines are read too). A queued job is later
 submitted from the same directory and with the same environment as your `jm submit` call.
 
-* **Groups**: `-g`, else the job name. A job's own `--prio` wins over its group's.
+* **Groups**: `-g`, else the first group of the config whose `match` regex is found in "<job name> <script path>",
+  else the job name. Group priorities live in the config (`groups`; `jm prio group:NAME N` writes there). A job's
+  own `--prio` wins over its group's.
 * **`--now`**: for job chains that need the Slurm id at once (`--parsable` and `--dependency=afterok:<id>` work as
-  with sbatch). Needs submit room only, not the running caps; never held nor sent back. If the QOS is full, it
+  with sbatch). Needs submit room only; once in Slurm it is held like any jm job when it does not fit the running
+  caps, but never sent back to the jm queue (the caller has its id). If the QOS is full, it
   sends lower-priority queued jm jobs back to the jm queue to make room; it only waits when your hand-submitted and
   `--now` jobs fill the budget, and gives up with exit code 75 after `--wait SEC` (0 = wait forever).
 * **`--after`**: start after these jm jobs completed successfully; if one fails, the job is blocked.
@@ -62,7 +65,8 @@ jobs from then on, counted in the caps) and sends its own lowest-priority pendin
 QOS is at 90 % again. Jobs you held yourself are never released by jm.
 
 **Capturing existing jobs**: `jm capture` adopts every queued job of yours that jm does not manage yet (on a
-partition of a known class; `NAME`: only jobs whose name contains it): group = job name, priority `capture_prio`.
+partition of a known class; `NAME`: only jobs whose name contains it), grouped by the same rules (group `match`
+regexes, here tested on the job name and command), with their group's priority, or `capture_prio` if it has none.
 From then on they count in the running caps, and their pending tasks that do not fit are held; with `--pin` they
 count but are never held. Jobs you held yourself stay held unless `--holds`: jm then takes the hold over and releases
 them when they fit (this replaces any script of yours that holds and releases jobs by the clock). `--dry-run` lists
@@ -103,6 +107,7 @@ Re-read at every cycle. Every key is optional (defaults in `jm/cli.py`, `DEFAULT
   "night": [19, 9],
   "weekend": [[4, 19], [0, 9]],
   "limits": {"gpu": {"day": 2, "night": 6}, "cpu": {"day": 8, "night": 20}},
+  "groups": {"sims": {"prio": 100, "match": "^sim_"}, "analysis": {"prio": 50, "match": "/projects/survey/analysis/"}},
   "daemon": {"partition": "cpu", "account": "myproject", "time": "7-00:00:00", "max_runtime_h": 160},
   "mail": false
 }
@@ -113,6 +118,7 @@ Re-read at every cycle. Every key is optional (defaults in `jm/cli.py`, `DEFAULT
 | `classes` | class name -> `partitions` it covers, `qos` used for the budget check before submission, `count`, `node`. Jobs on other partitions are never capped nor captured. |
 | `night`, `weekend` | night = [start hour, end hour] (`[20, 7]`); weekend = [[weekday, hour], [weekday, hour]], Monday = 0 (Friday night start -> Monday night end). Windows change on whole hours. |
 | `limits` | class -> window (`day`, `night`, `weekend`) -> cap in the class's units; absent = no cap. |
+| `groups` | group -> `prio`, `match` (regex searched in "<job name> <command>"; first match wins). |
 | `submit_limits` | QOS -> submit limit, overriding `sacctmgr` (useful when the limit is per account or not visible). |
 | `hand_room`, `now_reserve`, `capture_at`, `capture_prio`, `auto_capture` | budget fractions and capture (0.10, 0.05, 0.99, 1000, false). |
 | `stall_after_min`, `max_stalled_frac`, `stall_backoff_min` | backfilling (20, 0.25, 60). |
