@@ -56,7 +56,11 @@ def config():
     cfg = json.loads(json.dumps(DEFAULTS))
     p = HOME / 'config.json'
     if p.exists():
-        cfg.update(json.loads(p.read_text()))
+        for k, v in json.loads(p.read_text()).items():
+            if k == 'daemon':
+                cfg[k].update(v)              # partial daemon block keeps the other defaults
+            else:
+                cfg[k] = v
     return cfg
 
 
