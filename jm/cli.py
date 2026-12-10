@@ -160,7 +160,7 @@ def sbatch(j):
         env = json.loads((HOME / 'env' / f'{j["env"]}.json').read_text())
     p = slurm.run(['sbatch', '--parsable'] + args, env=env, cwd=j['cwd'], check=False)
     if p.returncode:
-        raise slurm.SlurmError(p.stderr.strip()[:500])
+        raise slurm.SlurmError(p.stderr.strip()[-500:])
     return p.stdout.strip().split(';')[0]
 
 

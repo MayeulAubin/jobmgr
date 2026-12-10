@@ -156,7 +156,7 @@ def parse_ts(s):
 def run(cmd, env=None, cwd=None, timeout=300, check=True):
     p = subprocess.run(cmd, capture_output=True, text=True, env=env, cwd=cwd, timeout=timeout)
     if check and p.returncode:
-        raise SlurmError(f'{" ".join(cmd[:3])}: exit {p.returncode}: {p.stderr.strip()[:500]}')
+        raise SlurmError(f'{" ".join(cmd[:3])}: exit {p.returncode}: {p.stderr.strip()[-500:]}')
     return p
 
 
