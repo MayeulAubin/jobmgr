@@ -132,6 +132,14 @@ exiting 0 = complete (reported once); `stop` exiting 0 = stopped on purpose (its
 in a row -> `restart`, at most `max_restarts` times per value printed by `key` (the chain's current step). Commands run
 with `bash -c` in the daemon's environment; long setups belong in a script.
 
+## Status
+
+`jm status` shows: the daemon's health; the current window; the submit budget per QOS (yours, and how much was
+submitted by hand); the running caps (jm jobs, in each class's unit); the use of every partition of your classes by
+all users (nodes full / mixed / idle, CPUs, GPUs, memory, from `sinfo`) next to your own running share; then one row
+per group, name and state: jm jobs, queued groups and jobs jm does not manage (state suffix `h`). `UNIT/TASK` is the
+weight of one task in its class's cap unit (1 for jobs, its GPUs, or its node share).
+
 ## Remote status
 
 `jm status cluster.example.org` runs `jm status --json` there over ssh (non-interactive login shell: `jm` must be on

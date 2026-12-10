@@ -280,7 +280,7 @@ def schedule(st, tasks, now, cfg, limits):
     return acts
 
 
-def snapshot(st, tasks, now, cfg, limits):
+def snapshot(st, tasks, now, cfg, limits, usage=None):
     """What `jm status` shows: budgets per QOS, caps and use per class, job counts per group."""
     nowd = dt.datetime.fromtimestamp(now)
     win, bounds = window(nowd, cfg['night'], cfg['weekend']), boundaries(nowd, cfg['night'], cfg['weekend'])
@@ -297,6 +297,8 @@ def snapshot(st, tasks, now, cfg, limits):
         if j is None:
             qos[t['qos']]['hand'] += 1
             h = hand.setdefault(t['master'], dict(name=t['name'], part=t['partition'], gpus=t['gpus'], limit=t['limit'],
+                                                  w=weight(classify(t['partition'], cfg), t, cfg)
+                                                  if classify(t['partition'], cfg) else None,
                                                   running=0, pending=0, held=0, reasons=Counter()))
             h[k] += 1
             if k == 'pending':
@@ -311,12 +313,18 @@ def snapshot(st, tasks, now, cfg, limits):
     for j in st['jobs'].values():
         if j['state'] != 'slurm':
             grp[j['group']][j['state']] += j.get('n', 1)
+    parts = {p: dict(u, mine_cpus=0, mine_gpus=0, mine_mem_gb=0.0) for p, u in (usage or {}).items()}
+    for t in tasks:
+        if t['state'] in RUN and t['partition'] in parts:
+            m = parts[t['partition']]
+            m['mine_cpus'] += t['cpus']; m['mine_gpus'] += t['gpus'] * t['nodes']; m['mine_mem_gb'] += t['mem_gb'] * t['nodes']
     for q, d in qos.items():
         d['limit'] = limits.get(q)
     for v in cls.values():
         for k in ('running', 'pending', 'held'):
             v[k] = round(v[k], 2)
-    return dict(time=now, window=win, next=bounds[0] if bounds else None, qos=dict(qos), classes=cls,
+    return dict(time=now, window=win, next=bounds[0] if bounds else None, qos=dict(qos), classes=cls, partitions=parts,
+                units={c: d.get('count', 'jobs') for c, d in cfg['classes'].items()},
                 groups={g: dict(c) for g, c in grp.items()},
                 hand={i: dict(h, reasons=None, reason=h['reasons'].most_common(1)[0][0] if h['reasons'] else '')
                       for i, h in hand.items()},

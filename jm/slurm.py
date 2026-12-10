@@ -199,6 +199,39 @@ def squeue(user):
     return tasks
 
 
+def parse_usage(out):
+    """sinfo -N -O NodeHost,Partition,CPUsState,AllocMem,Memory,Gres,GresUsed,StateCompact -> per partition
+    {nodes, full, mixed, idle, other, cpus_used, cpus, mem_used_gb, mem_gb, gpus_used, gpus} (all users)."""
+    parts = {}
+    for line in out.splitlines():
+        f = line.split()
+        if len(f) < 8:
+            continue
+        _, part, cs, am, m, gres, gused, state = f[:8]
+        p = parts.setdefault(part, dict(nodes=0, full=0, mixed=0, idle=0, other=0, cpus_used=0, cpus=0,
+                                        mem_used_gb=0.0, mem_gb=0.0, gpus_used=0, gpus=0))
+        a, _, o, t = (int(x) if x.isdigit() else 0 for x in cs.split('/'))
+        p['nodes'] += 1
+        st = state.rstrip('*~#!%$@^-+')
+        k = {'alloc': 'full', 'mix': 'mixed', 'idle': 'idle'}.get(st, 'other')
+        p[k] += 1
+        if k != 'other':                          # drained / down nodes count as unavailable, not as capacity
+            p['cpus_used'] += a; p['cpus'] += t - o
+            p['mem_used_gb'] += mem_gb(am); p['mem_gb'] += mem_gb(m)
+            p['gpus_used'] += gpus({'tres': gused}) if gused not in ('(null)', 'N/A') else 0
+            p['gpus'] += gpus({'tres': gres}) if gres not in ('(null)', 'N/A') else 0
+    return parts
+
+
+def partition_usage(partitions):
+    fmt = 'NodeHost:60,Partition:60,CPUsState:40,AllocMem:20,Memory:20,Gres:150,GresUsed:150,StateCompact:20'
+    try:                                          # display only: never let it break a cycle
+        p = run(['sinfo', '-h', '-N', '-p', ','.join(partitions), '-O', fmt], check=False, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    return parse_usage(p.stdout) if not p.returncode else {}
+
+
 def array_throttles(user):
     """{array job id: its throttle (the %N of --array)} for the arrays of `user` that have one."""
     out = {}

@@ -350,7 +350,8 @@ def cycle(cfg, dry=False):
                 if a == 'submit' and j['errors'] >= 5:
                     j.update(state='failed', ended=now, error=str(e))
                     notes.append((f'job {jid} ({j["name"]}) refused 5 times by sbatch', str(e)))
-        st['snap'] = sched.snapshot(st, tasks, now, cfg, limits)
+        parts = sorted({p for d in cfg['classes'].values() for p in d.get('partitions', [])})
+        st['snap'] = sched.snapshot(st, tasks, now, cfg, limits, slurm.partition_usage(parts) if parts else None)
         st['daemon'] = dict(job=os.environ.get('SLURM_JOB_ID'), host=os.uname().nodename, beat=now, period=cfg['period'])
         purge(st, now, cfg)
         if not dry:
@@ -619,7 +620,7 @@ def job_rows(d):
         st = 'RUN' if h['running'] else 'HELD' if h['held'] else 'PEND'
         rows.append(dict(order=3, id='-', group='(hand)', name=h['name'], st=st + 'h', slurm=sid, prio='-',
                          R=h['running'], P=h['pending'], H=h['held'], tasks=h['running'] + h['pending'] + h['held'],
-                         gpu=h['gpus'] or '', unit='', part=h['part'], limit=mins(h['limit']), age='',
+                         gpu=h['gpus'] or '', unit='' if h.get('w') is None else f'{h["w"]:g}', part=h['part'], limit=mins(h['limit']), age='',
                          info=h['reason']))
     merged = {}                                  # jobs with the same group, name, state, priority: one row
     for r in rows:
@@ -644,7 +645,7 @@ def job_rows(d):
 # (key, header, drop rank: higher is dropped first when too wide, 0 never; flexible width)
 COLS = [('id', 'ID', 0, False), ('group', 'GROUP', 0, True), ('name', 'NAME', 3, True), ('st', 'STATE', 0, False),
         ('slurm', 'SLURM', 5, False), ('prio', 'PRIO', 0, False), ('R', 'R', 0, False), ('P', 'P', 0, False),
-        ('H', 'H', 4, False), ('tasks', 'TASKS', 6, False), ('gpu', 'GPU', 8, False), ('unit', 'UNIT', 7, False),
+        ('H', 'H', 4, False), ('tasks', 'TASKS', 6, False), ('gpu', 'GPU', 8, False), ('unit', 'UNIT/TASK', 7, False),
         ('part', 'PARTITION', 10, False), ('limit', 'LIMIT', 9, False), ('age', 'AGE', 2, False), ('info', 'INFO', 1, True)]
 
 
@@ -681,9 +682,21 @@ def render(d, width=120, height=None):
         out.append(f'window {s["window"]}{nxt}')
         out.append('submit budget: ' + ', '.join(
             f'{q} {v["total"]}/{v["limit"] or "-"} (hand {v["hand"]})' for q, v in sorted(s['qos'].items())))
-        out.append('running caps: ' + ', '.join(
-            f'{c} {v["running"]:g}/{v["cap"] if v["cap"] is not None else "-"} (pend {v["pending"]:g}, held {v["held"]:g})'
-            for c, v in s['classes'].items()))
+        units = s.get('units', {})
+        out.append('running caps (jm jobs): ' + ', '.join(
+            f'{c} {v["running"]:g}/{v["cap"] if v["cap"] is not None else "-"} {units.get(c, "jobs")} '
+            f'(pending {v["pending"]:g}, held {v["held"]:g})' for c, v in s['classes'].items()))
+        if s.get('partitions'):
+            out.append('partitions (all users; mine = my running jobs):')
+            for p, u in sorted(s['partitions'].items()):
+                pct = lambda a, b: f'{100 * a / b:.0f}%' if b else '-'
+                line = (f'  {p:<12} {u["nodes"]} nodes: {u["full"]} full, {u["mixed"]} mixed, {u["idle"]} idle'
+                        + (f', {u["other"]} down/drain/resv' if u['other'] else '')
+                        + f' | CPU {u["cpus_used"]}/{u["cpus"]} {pct(u["cpus_used"], u["cpus"])}'
+                        + (f' | GPU {u["gpus_used"]}/{u["gpus"]}' if u['gpus'] else '')
+                        + f' | mem {pct(u["mem_used_gb"], u["mem_gb"])}'
+                        + f' | mine: {u["mine_cpus"]} CPU' + (f', {u["mine_gpus"]} GPU' if u['gpus'] else ''))
+                out.append(line[:width])
     rows = job_rows(d)
     if rows:
         lines = table(rows, width)
@@ -692,7 +705,8 @@ def render(d, width=120, height=None):
             lines = lines[:keep] + [f'... {len(lines) - keep} more rows (jm status --all, jm ls -a)']
         out += [''] + lines
     out.append('* = --now job or pinned, c = captured, h = not managed by jm (counts in the submit budget only); '
-               'R/P/H = running/pending/held tasks; UNIT = cap units per task')
+               'R/P/H = running/pending/held tasks; UNIT/TASK = weight of one task in its cap unit '
+               '(nodes: largest of its CPU, memory, GPU shares of a node)')
     return '\n'.join(out)
 
 
