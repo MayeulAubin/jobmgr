@@ -51,6 +51,7 @@ bin/gpu_sbatch              # drop-in for ~/slurm_gate/gpu_sbatch, goes through 
   ]
 }
 ```
+(`$RUN` stands for the run directory: write it out in each command.)
 Classes map partitions to a class and its QOS (`classes`, default gpu = gpu_v100/gpu_h100, htc = htc/htc_highmem);
 jobs on other partitions (htc_daemon...) are never capped nor captured. A watch is alive while a queued job's name or
 command contains `jobs`; dead twice in a row (`watch_period`) -> `restart`, at most `max_restarts` (3) per `key`.
