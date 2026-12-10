@@ -131,10 +131,11 @@ def deps_state(j, jobs, finished):
     return st
 
 
-def capture(st, tasks, cfg, limits, now, force=False, match=None, pin=False):
+def capture(st, tasks, cfg, limits, now, force=False, match=None, pin=False, holds=False, throttles=None):
     """Adopt hand-submitted jobs (of a known class): those of every QOS at capture_at of its limit, or with force all
     of them (whose name contains `match`, if given). Group = job name, priority capture_prio; pin: counted in the
-    caps but never held. Returns the new jm ids."""
+    caps but never held; holds: take over your holds (jm releases them when they fit); throttles: {slurm id: the
+    array's own throttle}, kept as an upper bound. Returns the new jm ids."""
     jm_sids = {j['slurm_id'] for j in st['jobs'].values() if j['state'] == 'slurm'}
     total = Counter(t['qos'] for t in tasks)
     new = []
@@ -151,7 +152,9 @@ def capture(st, tasks, cfg, limits, now, force=False, match=None, pin=False):
         st['jobs'][jid] = dict(id=jid, seq=st['seq'], group=ts[0]['name'], name=ts[0]['name'], state='slurm',
                                slurm_id=sid, cls=cls, qos=q, n=len(ts), w=w, run_units=len(ts) * w,
                                time=ts[0]['limit'], part=ts[0]['partition'], gpus=ts[0]['gpus'],
-                               prio=cfg['capture_prio'], captured=True, pinned=pin, since=now, submitted=now)
+                               prio=cfg['capture_prio'], captured=True, pinned=pin, since=now, submitted=now,
+                               held=holds and any(t['reason'] == 'JobHeldUser' for t in ts),
+                               user_throttle=(throttles or {}).get(sid))
         new.append(jid)
     return new
 
@@ -187,7 +190,9 @@ def overflow_evictions(st, tasks, cfg, limits):
 
 
 def schedule(st, tasks, now, cfg, limits):
-    """[(action, jm id)] with action in hold / release / requeue / submit, in order."""
+    """[(action, jm id[, value])]: hold / release / requeue / submit, and (throttle, id, n) for arrays, in order.
+    An array in Slurm is released in part: its throttle is set to the running tasks plus as many pending tasks as
+    fit (never above its own throttle), and it is held only when none fits."""
     nowd = dt.datetime.fromtimestamp(now)
     win, bounds = window(nowd, cfg['night'], cfg['weekend']), boundaries(nowd, cfg['night'], cfg['weekend'])
     proj = {c: Proj(cfg['limits'].get(c), win, bounds) for c in cfg['classes']}
@@ -202,13 +207,19 @@ def schedule(st, tasks, now, cfg, limits):
     for j in jobs.values():
         P = proj.get(j.get('cls'))
         if j['state'] == 'slurm' and P is not None:
-            w, pend = j.get('w', 1), []
-            for t in bm.get(j['slurm_id'], []):
+            w, pend, ts = j.get('w', 1), [], bm.get(j['slurm_id'], [])
+            arr = any('_' in t['id'] for t in ts) and not j.get('pinned')
+            nrun = 0
+            for t in ts:
                 if t['state'] in RUN:
-                    P.add(w, t['end'] or end_of(t['limit']))
-                elif t['state'] == 'PENDING' and (t['reason'] not in IDLE or (t['reason'] == 'JobHeldUser' and j.get('held'))):
+                    P.add(w, t['end'] or end_of(t['limit'])); nrun += 1
+                elif t['state'] == 'PENDING' and (t['reason'] not in IDLE or (t['reason'] == 'JobHeldUser' and j.get('held'))
+                                                  or (arr and t['reason'] == 'JobArrayTaskLimit')):
                     pend.append(t)
             held = bool(pend) and all(t['reason'] == 'JobHeldUser' for t in pend)
+            if arr and pend:                             # partial release through the array throttle
+                cands.append((j, (w, len(pend), nrun), held, False))
+                continue
             stall = bool(pend) and not held and now - j.get('since', now) > stall_s
             if pend and j.get('pinned'):
                 P.add(len(pend) * w, end_of(j['time']))      # --now jobs: counted, never held
@@ -224,7 +235,25 @@ def schedule(st, tasks, now, cfg, limits):
     for j, units, held, stall in cands:
         c, end = j.get('cls'), end_of(j['time'])
         P = proj.get(c) or Proj({}, win, bounds)
-        if j['state'] == 'slurm' and stall:
+        if isinstance(units, tuple):
+            w, npend, nrun = units
+            lo, hi = 0, npend                            # largest k pending tasks that fit (fits is monotonic)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                lo, hi = (mid, hi) if P.fits(mid * w, end) else (lo, mid - 1)
+            if lo == 0:                                  # none fits: throttle to the running tasks, or hold
+                if nrun and j.get('throttle') != nrun:
+                    acts.append(('throttle', j['id'], nrun))
+                elif not nrun and not held:
+                    acts.append(('hold', j['id']))
+                continue
+            P.add(lo * w, end)
+            target = min(nrun + lo, j.get('user_throttle') or INF)
+            if j.get('throttle') != target:
+                acts.append(('throttle', j['id'], target))
+            if held:
+                acts.append(('release', j['id']))
+        elif j['state'] == 'slurm' and stall:
             cap = P.cap(win)
             room = probes[c] == 0 or probes[c] + units <= cfg['max_stalled_frac'] * cap
             if j.get('captured') or (room and P.fits(units, end, now=False)):

@@ -148,6 +148,7 @@ def new_jobs(st, cfg, args, cwd, group=None, prio=None, after=(), retries=None, 
                                run_units=min(n, thr or n) * w, time=t, prio=prio,
                                after=list(after), retries=cfg['retries'] if retries is None else retries,
                                args=list(args), array=a if len(arrays) > 1 else None, cwd=cwd, env=env,
+                               user_throttle=thr,
                                queued=time.time())
         out.append(jid)
     return out
@@ -165,10 +166,14 @@ def sbatch(j):
     return p.stdout.strip().split(';')[0]
 
 
-def evict(j):
+def evict(st, j):
+    """Back to the jm queue. The intent is saved before the scancel: a crash in between loses nothing."""
+    j['evicting'] = True
+    save(st)
     slurm.run(['scancel', j['slurm_id']], check=False)
     log(f'evict {j["id"]} ({j["name"]}, slurm {j["slurm_id"]}) back to the queue')
-    j.update(state='queued', slurm_id=None, held=False)
+    j.update(state='queued', slurm_id=None, held=False, throttle=None, evicting=False)
+    save(st)
 
 
 def cmd_submit(argv):
@@ -226,7 +231,7 @@ def submit_now(cfg, args, cwd, o):
             ev = sched.to_evict(st, tasks, cfg, limits, q, need, below=sched.prio(j, st['groups'])) if need > 0 else []
             if need <= 0 or ev:
                 for e in ev:
-                    evict(e)
+                    evict(st, e)
                 try:
                     sid = sbatch(j)
                 except slurm.SlurmError as e:
@@ -256,6 +261,9 @@ def reconcile(st, tasks, now):
     gone = {j['slurm_id']: j for j in st['jobs'].values() if j['state'] == 'slurm' and j['slurm_id'] not in live}
     states = slurm.sacct_states(gone) if gone else {}
     for sid, j in gone.items():
+        if j.get('evicting'):                    # crashed between saving an eviction and finishing it
+            j.update(state='queued', slurm_id=None, held=False, throttle=None, evicting=False)
+            continue
         s = [x for x in states.get(sid, []) if x not in ('PENDING', 'RUNNING', 'REQUEUED')]
         if not s:
             j['missing'] = j.get('missing', 0) + 1
@@ -307,25 +315,32 @@ def cycle(cfg, dry=False):
                     log(f'[dry] evict {j["id"]} {j["name"]}')
                 else:
                     tasks = [t for t in tasks if t['master'] != j['slurm_id']]
-                    evict(j)
+                    evict(st, j)
         acts = sched.schedule(st, tasks, now, cfg, limits)
-        for a, jid in acts:
+        for act in acts:
+            a, jid = act[0], act[1]
             j = st['jobs'][jid]
             if dry:
-                log(f'[dry] {a} {jid} {j["name"]} ({j["group"]}, {j["n"]} tasks)'); continue
+                log(f'[dry] {a} {jid} {j["name"]} ({j["group"]}, {j["n"]} tasks){" -> %s" % act[2] if len(act) > 2 else ""}')
+                continue
             try:
                 if a == 'requeue':
-                    evict(j)
                     j['not_before'] = now + cfg['stall_backoff_min'] * 60
+                    evict(st, j)
                 elif a == 'submit':
                     j.update(state='slurm', slurm_id=sbatch(j), since=time.time(), submitted=time.time(), held=False)
                     log(f'submit {jid} {j["name"]} -> {j["slurm_id"]}')
+                elif a == 'throttle':
+                    slurm.run(['scontrol', 'update', f'JobId={j["slurm_id"]}', f'ArrayTaskThrottle={act[2]}'])
+                    j['throttle'] = act[2]
+                    log(f'throttle {jid} {j["name"]} ({j["slurm_id"]}) -> {act[2]} tasks at once')
                 else:
                     slurm.run(['scontrol', a, j['slurm_id']])
                     j['held'] = a == 'hold'
                     if a == 'release':
                         j['since'] = time.time()
                     log(f'{a} {jid} {j["name"]} ({j["slurm_id"]})')
+                save(st)                         # every action on disk at once: a restart resumes exactly
             except slurm.SlurmError as e:
                 log(f'{a} {jid} failed: {e}')
                 j['errors'] = j.get('errors', 0) + 1
@@ -431,28 +446,38 @@ def cmd_daemon(argv):
 
 
 def cmd_capture(argv):
-    """jm capture [--pin] [--dry-run] [NAME]: adopt your queued jobs that jm does not manage yet (on a partition of a
+    """jm capture [--pin] [--holds] [--dry-run] [NAME]: adopt your queued jobs that jm does not manage yet (on a
+    partition of a
     known class; NAME: only jobs whose name contains it). They become jm jobs (group = job name, priority
     capture_prio) and count in the running caps; pending ones that do not fit get held, unless --pin (counted, never
-    held). --dry-run: show what would be captured and held."""
-    dry, pin = '--dry-run' in argv, '--pin' in argv
+    held). --holds: take over the holds you set (jm then releases those jobs when they fit; without it they stay
+    held until you release them). --dry-run: show what would be captured and done."""
+    dry, pin, holds = '--dry-run' in argv, '--pin' in argv, '--holds' in argv
     match = next((a for a in argv if not a.startswith('-')), None)
     cfg, now = config(), time.time()
     with locked():
         st = load()
         tasks = slurm.squeue(USER)
         limits = limits_of(cfg)
-        new = sched.capture(st, tasks, cfg, limits, now, force=True, match=match, pin=pin)
+        new = sched.capture(st, tasks, cfg, limits, now, force=True, match=match, pin=pin, holds=holds,
+                            throttles=slurm.array_throttles(USER))
         acts = sched.schedule(st, tasks, now, cfg, limits)
         by = {}
         for i in new:
             by.setdefault(st['jobs'][i]['group'], []).append(st['jobs'][i]['slurm_id'])
         for g, sids in sorted(by.items()):
             print(f'{"would capture" if dry else "captured"} {g}: {" ".join(sids)}')
-        for a, i in acts:
-            if a == 'hold' and i in new:
-                print(f'  {"would be" if dry else "will be"} held by the next cycle: {st["jobs"][i]["name"]} '
-                      f'{st["jobs"][i]["slurm_id"]} (does not fit the {st["jobs"][i]["cls"]} cap)')
+        verb = 'would' if dry else 'will'
+        for act in acts:
+            j = st['jobs'][act[1]]
+            if act[1] not in new:
+                continue
+            if act[0] == 'hold':
+                print(f'  next cycle {verb} hold {j["name"]} {j["slurm_id"]} (does not fit the {j["cls"]} cap)')
+            elif act[0] == 'release':
+                print(f'  next cycle {verb} release {j["name"]} {j["slurm_id"]}')
+            elif act[0] == 'throttle':
+                print(f'  next cycle {verb} let {act[2]} tasks of {j["name"]} {j["slurm_id"]} run at once')
         if not new:
             print('nothing to capture')
         if not dry:

@@ -200,6 +200,45 @@ class Scheduling(unittest.TestCase):
         self.assertEqual(sched.schedule(st2, tasks, now, cfg, {'gpu': 100}), [])
 
 
+    def test_array_partial_release(self):
+        """A captured held array of 10 tasks (0.25 node each) with a 2-node cap: throttle 8, then release; its own
+        throttle (%3) stays an upper bound."""
+        now = ts(0, 12)
+        cfg = dict(CFG, classes={'gpu': {'partitions': ['gpu_v100'], 'qos': 'gpu', 'count': 'nodes',
+                                         'node': {'cpus': 20, 'gpus': 4}}}, limits={'gpu': {'day': 2}})
+        tasks = [dict(task('a', reason='JobHeldUser', k=i), cpus=5, gpus=1) for i in range(10)]
+        st = st_of()
+        [jid] = sched.capture(st, tasks, cfg, {'gpu': 100}, now, force=True, holds=True)
+        self.assertEqual(sched.schedule(st, tasks, now, cfg, {'gpu': 100}), [('throttle', jid, 8), ('release', jid)])
+        st['jobs'][jid].update(held=False, throttle=8)
+        for t in tasks[:8]:
+            t.update(state='RUNNING', end=now + 3600)
+        for t in tasks[8:]:
+            t['reason'] = 'JobArrayTaskLimit'
+        self.assertEqual(sched.schedule(st, tasks, now, cfg, {'gpu': 100}), [])       # full: nothing to change
+        st2 = st_of()
+        sched.capture(st2, tasks[8:], cfg, {'gpu': 100}, now, force=True, throttles={'a': 1})
+        self.assertEqual(sched.schedule(st2, tasks[8:], now, cfg, {'gpu': 100})[0][2], 1)
+        # without --holds, a job you held stays held
+        st3 = st_of()
+        held = [dict(t, reason='JobHeldUser', state='PENDING') for t in tasks]
+        sched.capture(st3, held, cfg, {'gpu': 100}, now, force=True)
+        self.assertEqual(sched.schedule(st3, held, now, cfg, {'gpu': 100}), [])
+
+    def test_eviction_crash_recovery(self):
+        """A job saved as 'evicting' and then gone from Slurm goes back to the queue, not to 'cancelled'."""
+        from jm import cli
+        j = job(1, 'slurm', sid='77', evicting=True, args=['x.sh'])
+        st = st_of(j)
+        orig = slurm.sacct_states
+        slurm.sacct_states = lambda ids: {'77': ['CANCELLED']}
+        try:
+            cli.reconcile(st, [], ts(0, 12))
+        finally:
+            slurm.sacct_states = orig
+        self.assertEqual((j['state'], j['slurm_id']), ('queued', None))
+
+
 class EndToEnd(unittest.TestCase):
     def setUp(self):
         self.d = Path(tempfile.mkdtemp())

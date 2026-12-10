@@ -28,6 +28,8 @@ elif cmd == 'squeue':
             tid = jid if i == 'None' else f'{jid}_{i}'
             print('|'.join([tid, jid, j['name'], j['part'], j['qos'], s, r if s == 'PENDING' else 'None',
                             j['time'], 'N/A', j.get('gres', 'N/A'), '1', '1G', '1', '/x/' + j['name']]))
+elif cmd == 'scontrol' and args[0] == 'update':
+    db.setdefault('throttles', {})[args[1].split('=')[1]] = int(args[2].split('=')[1])
 elif cmd == 'scontrol':
     for t in db['jobs'][args[1]]['tasks'].values():
         if t[0] == 'PENDING':

@@ -199,6 +199,15 @@ def squeue(user):
     return tasks
 
 
+def array_throttles(user):
+    """{array job id: its throttle (the %N of --array)} for the arrays of `user` that have one."""
+    out = {}
+    for line in run(['squeue', '-u', user, '-h', '-o', '%i']).stdout.split():
+        if '%' in line and '_[' in line:
+            out[line.split('_')[0]] = int(line.rsplit('%', 1)[1].rstrip(']'))
+    return out
+
+
 def sacct_states(ids):
     """{slurm id: [state of each task]} for finished jobs."""
     out = {}

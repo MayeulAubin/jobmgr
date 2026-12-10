@@ -35,7 +35,7 @@ jm status [HOST] [--all] [--json]      # table sized to the terminal; HOST: over
 jm ls [-a] [GROUP]                     # jm jobs (-a: finished ones too)
 jm prio ID[,ID..]|group:NAME N         # group:NAME sets the group default
 jm cancel ID[,ID..]|group:NAME
-jm capture [--pin] [--dry-run] [NAME]  # adopt jobs you submitted without jm (see below)
+jm capture [--pin] [--holds] [--dry-run] [NAME]  # adopt jobs you submitted without jm (see below)
 jm start [--capture [--pin]] | jm stop # submit / cancel the daemon (--capture: adopt the existing jobs first)
 jm cycle [--dry-run]                   # one scheduling pass by hand (--dry-run: print what it would do)
 ```
@@ -64,13 +64,17 @@ QOS is at 90 % again. Jobs you held yourself are never released by jm.
 **Capturing existing jobs**: `jm capture` adopts every queued job of yours that jm does not manage yet (on a
 partition of a known class; `NAME`: only jobs whose name contains it): group = job name, priority `capture_prio`.
 From then on they count in the running caps, and their pending tasks that do not fit are held; with `--pin` they
-count but are never held. `--dry-run` lists what would be captured and held. Jobs jm does not manage still appear in
+count but are never held. Jobs you held yourself stay held unless `--holds`: jm then takes the hold over and releases
+them when they fit (this replaces any script of yours that holds and releases jobs by the clock). `--dry-run` lists
+what would be captured and done. Jobs jm does not manage still appear in
 `jm status` (state suffix `h`); they count in the submit budget only.
 
 **Running caps** (`limits`, per class and window, jm jobs only): at every cycle the queue is walked in priority order
 and each job that fits is submitted. A job fits if the cap holds now *and* at every later window change before its
 time limit ends: at 02:00, a 6 h job does not start if it would still run when the tighter day cap begins. Jobs
-already pending in Slurm that no longer fit (e.g. at 08:30) are held, and released when they fit again.
+already pending in Slurm that no longer fit (e.g. at 08:30) are held, and released when they fit again. An array
+in Slurm is released in part: jm sets its throttle (`ArrayTaskThrottle`) to the running tasks plus as many pending
+tasks as fit, never above the throttle it was submitted with, so a 1000-task array runs at the cap's pace.
 
 **Units**: a class counts jobs (`"count": "jobs"`, default), GPUs (`"gpus"`) or node equivalents (`"nodes"`): a job
 weighs the largest of its CPU, memory and GPU shares of the class's `node`, so with 20-CPU / 4-GPU / 190 GB nodes a
@@ -138,6 +142,10 @@ to your terminal.
 
 `config.json` (yours), `state.json` (jobs, groups, last snapshot), `env/` (environments of queued jobs),
 `watch.json`, `history.jsonl` (finished jobs after `keep_done_days`), `daemon_<jobid>.out` (daemon log), `lock`.
+
+Queued jobs live only in `state.json`, written (atomically) after every submission, hold, release, throttle change
+and eviction; an eviction is recorded before its `scancel`. Stopping or restarting the daemon loses nothing: the next
+one resumes from the file.
 
 ## Tests
 
