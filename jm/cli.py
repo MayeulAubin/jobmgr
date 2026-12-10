@@ -331,7 +331,10 @@ def cycle(cfg, dry=False):
                     j.update(state='slurm', slurm_id=sbatch(j), since=time.time(), submitted=time.time(), held=False)
                     log(f'submit {jid} {j["name"]} -> {j["slurm_id"]}')
                 elif a == 'throttle':
-                    slurm.run(['scontrol', 'update', f'JobId={j["slurm_id"]}', f'ArrayTaskThrottle={act[2]}'])
+                    p = slurm.run(['scontrol', 'update', f'JobId={j["slurm_id"]}', f'ArrayTaskThrottle={act[2]}'],
+                                  check=False)
+                    if p.returncode and 'already finished' not in p.stderr:   # finished tasks refuse, the rest is set
+                        raise slurm.SlurmError(p.stderr.strip()[-500:])
                     j['throttle'] = act[2]
                     log(f'throttle {jid} {j["name"]} ({j["slurm_id"]}) -> {act[2]} tasks at once')
                 else:
