@@ -1,0 +1,182 @@
+import datetime as dt
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from jm import sched, slurm  # noqa: E402
+
+CFG = {'night': [20, 5], 'limits': {'gpu': {'day': 4, 'night': 12, 'weekend': 12}},
+       'classes': {'gpu': {'partitions': ['gpu_v100'], 'qos': 'gpu'}, 'htc': {'partitions': ['htc'], 'qos': 'normal'}},
+       'hand_room': 0.1, 'now_reserve': 0.05, 'capture_at': 0.99, 'capture_prio': 1000, 'stall_after_min': 20,
+       'max_stalled_frac': 0.25, 'submit_per_cycle': 50}
+WED = dt.datetime(2026, 12, 9)          # a Wednesday
+
+
+def ts(day, h, m=0):
+    return (WED + dt.timedelta(days=day, hours=h, minutes=m)).timestamp()
+
+
+def job(i, state='queued', cls='gpu', time=60, prio=0, n=1, sid=None, **kw):
+    return dict(id=str(i), seq=i, group=kw.pop('group', 'g'), name=f'j{i}', state=state, slurm_id=sid, cls=cls,
+                qos='gpu' if cls == 'gpu' else 'normal', n=n, run_units=n, time=time, prio=prio, **kw)
+
+
+def task(sid, state='PENDING', reason='Priority', qos='gpu', part='gpu_v100', end=None, k=None):
+    return dict(id=sid if k is None else f'{sid}_{k}', master=sid, name='x', partition=part, qos=qos, state=state,
+                reason=reason, limit=60, end=end, cmd='')
+
+
+def st_of(*jobs):
+    return {'seq': 100, 'jobs': {j['id']: j for j in jobs}, 'groups': {}, 'finished': {}}
+
+
+class Parsing(unittest.TestCase):
+    def test_time(self):
+        self.assertEqual(slurm.parse_time('90'), 90)
+        self.assertEqual(slurm.parse_time('4:00:00'), 240)
+        self.assertEqual(slurm.parse_time('1:30'), 2)
+        self.assertEqual(slurm.parse_time('3-00:00:00'), 3 * 1440)
+        self.assertEqual(slurm.parse_time('1-12'), 2160)
+        self.assertIsNone(slurm.parse_time('UNLIMITED'))
+
+    def test_arrays(self):
+        self.assertEqual(slurm.array_ids('0-9:2,15%4'), [0, 2, 4, 6, 8, 15])
+        self.assertEqual(slurm.split_array('0-4,7%2', 3), ['0-2%2', '3-4,7%2'])
+        self.assertEqual(slurm.with_array(['-a', '0-9', '-p', 'htc', 's.sh', 'x'], '3-4'),
+                         ['-p', 'htc', '--array=3-4', 's.sh', 'x'])
+
+    def test_spec(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, 's.sh').write_text('#!/bin/bash\n#SBATCH -p gpu_v100  # comment\n#SBATCH --time=2:00:00\n'
+                                       '#SBATCH -J fromscript\necho hi\n#SBATCH -J ignored\n')
+            spec = slurm.job_spec(['-J', 'cli', '--parsable', '-c5', 's.sh', '-t', 'arg'], d)
+            self.assertEqual((spec['partition'], spec['time'], spec['job-name']), ('gpu_v100', '2:00:00', 'cli'))
+
+
+class Windows(unittest.TestCase):
+    def test_window(self):
+        w = lambda d, h: sched.window(WED + dt.timedelta(days=d, hours=h), [20, 5])
+        self.assertEqual([w(0, 4), w(0, 5), w(0, 19), w(0, 20)], ['night', 'day', 'day', 'night'])
+        self.assertEqual([w(2, 21), w(3, 12), w(5, 4), w(5, 5)], ['night', 'weekend', 'weekend', 'day'])
+
+    def test_anticipation(self):
+        """At 02:00 a 4 h job fits the night cap (12) only if <= 3 others still run past 05:00 (day cap 4)."""
+        now = ts(0, 2)
+        jobs = [job(i, 'slurm', time=120, sid=str(i)) for i in range(3)]          # end 04:00
+        jobs += [job(10 + i, 'slurm', time=600, sid=str(10 + i)) for i in range(3)]  # end 12:00
+        tasks = [task(j['slurm_id'], 'RUNNING', end=now + j['time'] * 60) for j in jobs]
+        q = [job(20, time=240), job(21, time=240), job(22, time=60)]
+        acts = sched.schedule(st_of(*jobs, *q), tasks, now, CFG, {'gpu': 100})
+        self.assertEqual(acts, [('submit', '20'), ('submit', '22')])   # 21 would make 5 running at 05:00
+
+
+class Scheduling(unittest.TestCase):
+    def test_backfill_stalled(self):
+        """Day cap 4: four big jobs pending for an hour stop blocking; small jobs start beside them (max 25% = 1)."""
+        now = ts(0, 12)
+        big = [job(i, 'slurm', time=60, sid=str(i), since=now - 3600) for i in range(4)]
+        tasks = [task(str(i)) for i in range(4)]
+        q = [job(10, time=30), job(11, time=30)]
+        acts = sched.schedule(st_of(*big, *q), tasks, now, CFG, {'gpu': 100})
+        # 1 big job may stall (25% of 4); the 3 others count now -> room for 1 small job; nothing is held
+        self.assertEqual(acts, [('submit', '10')])
+
+    def test_hold_before_day(self):
+        """04:30, night cap 12 -> day cap 4: a fresh pending 3 h job beyond the day cap is held, released later."""
+        now = ts(0, 4, 30)
+        run = [job(i, 'slurm', time=600, sid=str(i)) for i in range(4)]
+        pend = job(9, 'slurm', time=180, sid='9', since=now)
+        tasks = [task(str(i), 'RUNNING', end=now + 36000) for i in range(4)] + [task('9')]
+        self.assertEqual(sched.schedule(st_of(*run, pend), tasks, now, CFG, {'gpu': 100}), [('hold', '9')])
+        pend['held'] = True
+        tasks[-1]['reason'] = 'JobHeldUser'
+        tasks = tasks[-1:]                                    # the 4 running jobs ended
+        self.assertEqual(sched.schedule(st_of(pend), tasks, now, CFG, {'gpu': 100}), [('release', '9')])
+
+    def test_priority_and_feed_cap(self):
+        now = ts(2, 22)                                       # Friday night: cap 12
+        q = [job(i, prio=i % 3, time=30) for i in range(20)]
+        acts = sched.schedule(st_of(*q), [], now, CFG, {'gpu': 10})   # feed cap 8.5 tasks -> 8 submits
+        self.assertEqual(len(acts), 8)
+        self.assertTrue(all(st_of(*q)['jobs'][i]['prio'] == 2 for _, i in acts[:6]))
+
+    def test_dependency(self):
+        a, b = job(1, 'slurm', sid='1'), job(2, after=['1'])
+        st = st_of(a, b)
+        self.assertEqual(sched.schedule(st, [task('1', 'RUNNING', end=ts(0, 13))], ts(0, 12), CFG, {}), [])
+        a['state'] = 'done'
+        self.assertEqual(sched.schedule(st, [], ts(0, 12), CFG, {}), [('submit', '2')])
+        a['state'] = 'failed'
+        self.assertEqual(sched.deps_state(b, st['jobs'], {}), 'broken')
+
+    def test_capture_and_evict(self):
+        """gpu limit 10: 9 jm pending + 1 hand job = 100% -> capture the hand job, evict lowest prio down to 9."""
+        now = ts(0, 12)
+        mine = [job(i, 'slurm', sid=str(i), prio=i) for i in range(9)]
+        tasks = [task(str(i)) for i in range(9)] + [task('h1')]
+        st = st_of(*mine)
+        new = sched.capture(st, tasks, CFG, {'gpu': 10}, now)
+        self.assertEqual([st['jobs'][i]['slurm_id'] for i in new], ['h1'])
+        self.assertEqual(st['jobs'][new[0]]['prio'], 1000)
+        ev = sched.overflow_evictions(st, tasks, CFG, {'gpu': 10})
+        self.assertEqual([j['id'] for j in ev], ['0'])        # 10 -> 9 = (1 - hand_room) * 10
+
+
+class EndToEnd(unittest.TestCase):
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+        b = self.d / 'bin'; b.mkdir()
+        for c in ('sbatch', 'squeue', 'scontrol', 'scancel', 'sacct', 'sacctmgr', 'mail'):
+            (b / c).symlink_to(ROOT / 'tests' / 'fakeslurm.py')
+        (self.d / 'job.sh').write_text('#!/bin/bash\n#SBATCH -p gpu_v100\n#SBATCH -t 30\necho\n')
+        self.env = dict(os.environ, PATH=f'{b}:{os.environ["PATH"]}', JM_HOME=str(self.d / 'jm'),
+                        FAKE_SLURM=str(self.d / 'slurm.json'))
+        (self.d / 'jm').mkdir()
+        (self.d / 'jm' / 'config.json').write_text(json.dumps(
+            {'limits': {'gpu': {'day': 3, 'night': 3, 'weekend': 3}}, 'retries': 1}))
+
+    def jm(self, *a, env=None):
+        p = subprocess.run([str(ROOT / 'bin' / 'jm'), *a], capture_output=True, text=True, cwd=self.d,
+                           env=dict(self.env, **(env or {})))
+        self.assertIn(p.returncode, (0, 75), p.stderr)
+        return p
+
+    def slurm(self):
+        return json.loads((self.d / 'slurm.json').read_text())
+
+    def test_flow(self):
+        ids = self.jm('submit', '-g', 'shA', '--', '--array=0-6', 'job.sh', env={'JM_TEST_X': 'hello'}).stdout.split()
+        self.assertEqual(len(ids), 3)                               # array split into chunks of <= cap 3
+        self.jm('submit', 'job.sh')
+        self.jm('cycle')                                            # cap 3: first chunk (3 tasks) only
+        jobs = self.slurm()['jobs']
+        self.assertEqual(len(jobs), 1)
+        [sid] = jobs
+        self.assertEqual(jobs[sid]['env_x'], 'hello')               # submitter's environment kept
+        subprocess.run([str(ROOT / 'tests' / 'fakeslurm.py'), 'set', sid, 'FAILED'], env=self.env)
+        self.jm('cycle')                                            # failed -> retried (retries 1) -> resubmitted
+        self.assertEqual(len(self.slurm()['jobs']), 1)
+        self.jm('prio', 'group:shA', '-5')
+        sid = next(iter(self.slurm()['jobs']))
+        subprocess.run([str(ROOT / 'tests' / 'fakeslurm.py'), 'set', sid, 'COMPLETED'], env=self.env)
+        self.jm('cycle')            # shA now below the plain job: job.sh first, then chunk 3 (1 task) backfills
+        self.assertEqual(sorted(list(j['tasks']) for j in self.slurm()['jobs'].values()), [['6'], ['None']])
+        # --now: gpu limit 10, now cap 9. Fill with hand jobs, then --now evicts queued jm work to fit.
+        for _ in range(8):
+            subprocess.run(['sbatch', '-p', 'gpu_v100', str(self.d / 'job.sh')], env=self.env, capture_output=True)
+        p = self.jm('submit', '--now', '--wait', '1', '--', '--parsable', 'job.sh')
+        self.assertTrue(p.stdout.strip().isdigit(), p.stdout + p.stderr)
+        self.assertEqual(sum(1 for j in self.slurm()['jobs'].values() if j['qos'] == 'gpu'), 9)
+        out = self.jm('status').stdout
+        self.assertIn('gpu', out)
+        self.assertIn('shA', self.jm('ls').stdout)
+
+
+if __name__ == '__main__':
+    unittest.main()

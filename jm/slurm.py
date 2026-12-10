@@ -1,0 +1,184 @@
+"""Slurm side of jm: sbatch option parsing, array specs, time limits, and thin wrappers around the Slurm commands."""
+from __future__ import annotations
+
+import datetime as dt
+import os
+import shlex
+import subprocess
+
+# sbatch options that take no value (everything else takes one, attached with '=' / glued, or as the next token)
+NOVAL = {'--parsable', '--hold', '-H', '--exclusive', '--requeue', '--no-requeue', '--test-only', '--quiet', '-Q',
+         '--verbose', '-v', '--overcommit', '-O', '--oversubscribe', '-s', '--contiguous', '--spread-job',
+         '--use-min-nodes', '--ignore-pbs', '--wait', '-W', '--no-kill', '-k', '--help', '-h', '--usage',
+         '--version', '-V'}
+SHORT = {'-p': 'partition', '-t': 'time', '-a': 'array', '-J': 'job-name', '-q': 'qos', '-d': 'dependency',
+         '-A': 'account', '-o': 'output'}
+
+
+class SlurmError(RuntimeError):
+    pass
+
+
+def split_args(args):
+    """sbatch args -> ([(name, value, tokens)], [script, script args...]). name is the long option name."""
+    opts, i = [], 0
+    while i < len(args):
+        a = args[i]
+        if not a.startswith('-') or a == '-':
+            return opts, list(args[i:])
+        if a.startswith('--'):
+            k, eq, v = a[2:].partition('=')
+            toks = [a]
+            if not eq and a not in NOVAL and i + 1 < len(args):
+                v = args[i + 1]; toks.append(v); i += 1
+        else:
+            k = SHORT.get(a[:2], a[1:2]); toks = [a]
+            if len(a) > 2:
+                v = a[2:]
+            elif a in NOVAL or i + 1 >= len(args):
+                v = ''
+            else:
+                v = args[i + 1]; toks.append(v); i += 1
+        opts.append((k, v, toks)); i += 1
+    return opts, []
+
+
+def script_args(path):
+    """The #SBATCH options of a batch script (read until its first command line)."""
+    out = []
+    try:
+        with open(path) as f:
+            for line in f:
+                s = line.strip()
+                if s.startswith('#SBATCH'):
+                    out += shlex.split(s[7:], comments=True)
+                elif s and not s.startswith('#'):
+                    break
+    except (OSError, UnicodeDecodeError):
+        pass
+    return out
+
+
+def job_spec(args, cwd):
+    """Effective sbatch options of a submission: #SBATCH lines of the script, overridden by the command line."""
+    opts, rest = split_args(args)
+    spec = {}
+    if rest and not any(k == 'wrap' for k, _, _ in opts):
+        spec.update((k, v) for k, v, _ in split_args(script_args(os.path.join(cwd, rest[0])))[0])
+    spec.update((k, v) for k, v, _ in opts)
+    return spec
+
+
+def with_array(args, array):
+    """args with every --array option replaced by --array=<array> (placed before the script)."""
+    opts, rest = split_args(args)
+    toks = [t for k, _, ts in opts if k != 'array' for t in ts]
+    return toks + [f'--array={array}'] + rest
+
+
+def parse_time(s):
+    """Slurm time limit (M, M:S, H:M:S, D-H, D-H:M, D-H:M:S) -> minutes, rounded up; None if unlimited/unknown."""
+    s = (s or '').strip()
+    if not s or s.upper() in ('UNLIMITED', 'INFINITE', 'NOT_SET', 'N/A', 'INVALID', 'NONE'):
+        return None
+    days = 0
+    if '-' in s:
+        d, s = s.split('-', 1)
+        days = int(d)
+        p = [int(x) for x in s.split(':')] + [0, 0]
+        h, m, sec = p[:3]
+    else:
+        p = [int(x) for x in s.split(':')]
+        h, m, sec = {1: (0, p[0], 0), 2: (0, *p), 3: tuple(p)}[len(p)]
+    return days * 1440 + h * 60 + m + (sec + 59) // 60
+
+
+def array_ids(spec):
+    """'0-9:2,15%4' -> [0, 2, 4, 6, 8, 15]"""
+    ids = []
+    for p in spec.split('%')[0].split(','):
+        st = 1
+        if ':' in p:
+            p, st = p.split(':'); st = int(st)
+        if '-' in p:
+            a, b = map(int, p.split('-')); ids += range(a, b + 1, st)
+        else:
+            ids.append(int(p))
+    return ids
+
+
+def array_throttle(spec):
+    return int(spec.split('%')[1]) if '%' in spec else None
+
+
+def compress(ids):
+    """[0, 1, 2, 5] -> '0-2,5'"""
+    out, i = [], 0
+    while i < len(ids):
+        j = i
+        while j + 1 < len(ids) and ids[j + 1] == ids[j] + 1:
+            j += 1
+        out.append(str(ids[i]) if i == j else f'{ids[i]}-{ids[j]}')
+        i = j + 1
+    return ','.join(out)
+
+
+def split_array(spec, chunk):
+    """Array spec -> list of sub-specs of at most `chunk` tasks each, throttle kept."""
+    ids, t = array_ids(spec), array_throttle(spec)
+    sfx = f'%{t}' if t else ''
+    return [compress(ids[i:i + chunk]) + sfx for i in range(0, len(ids), chunk)]
+
+
+def parse_ts(s):
+    try:
+        return dt.datetime.fromisoformat(s).timestamp()
+    except (ValueError, TypeError):
+        return None
+
+
+# ---- commands -------------------------------------------------------------------------------------------------------
+
+def run(cmd, env=None, cwd=None, timeout=300, check=True):
+    p = subprocess.run(cmd, capture_output=True, text=True, env=env, cwd=cwd, timeout=timeout)
+    if check and p.returncode:
+        raise SlurmError(f'{" ".join(cmd[:3])}: exit {p.returncode}: {p.stderr.strip()[:500]}')
+    return p
+
+
+SQ_FMT = '%i|%A|%j|%P|%q|%T|%r|%l|%e|%o'
+
+
+def squeue(user):
+    """One dict per job / array task of `user` (array tasks expanded, as Slurm counts them for the submit limit)."""
+    tasks = []
+    for line in run(['squeue', '-u', user, '-h', '-r', '-o', SQ_FMT]).stdout.splitlines():
+        f = line.split('|', 9)
+        if len(f) == 10:
+            tasks.append(dict(id=f[0], master=f[1], name=f[2], partition=f[3], qos=f[4], state=f[5], reason=f[6],
+                              limit=parse_time(f[7]), end=parse_ts(f[8]), cmd=f[9]))
+    return tasks
+
+
+def sacct_states(ids):
+    """{slurm id: [state of each task]} for finished jobs."""
+    out = {}
+    ids = list(ids)
+    for i in range(0, len(ids), 200):
+        p = run(['sacct', '-X', '-n', '-P', '-j', ','.join(ids[i:i + 200]), '-o', 'JobID,State'], check=False)
+        for line in p.stdout.splitlines():
+            jid, _, state = line.partition('|')
+            if state:
+                out.setdefault(jid.split('_')[0], []).append(state.split()[0])
+    return out
+
+
+def qos_submit_limits():
+    """{qos: MaxSubmitPU} from sacctmgr (qos without a limit are left out)."""
+    p = run(['sacctmgr', '-n', '-P', 'show', 'qos', 'format=name,maxsubmitpu'], check=False)
+    out = {}
+    for line in p.stdout.splitlines():
+        q, _, n = line.partition('|')
+        if n.strip().isdigit():
+            out[q.strip()] = int(n)
+    return out
