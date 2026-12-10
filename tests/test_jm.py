@@ -56,6 +56,20 @@ class Parsing(unittest.TestCase):
                          [4, 2, 0, 1])
         self.assertEqual([slurm.gpus(x) for x in ({'gres': 'gpu:3'}, {'gpus': 'v100:2'}, {'mem': '4G'})], [3, 2, 0])
 
+    def test_squeue_parse(self):
+        """A started array task is listed under its array (%F), not its own job id."""
+        out = ('66562797_47|66562797|tl|gpu_v100|gpu|PENDING|JobArrayTaskLimit|4:00:00|N/A|gres/gpu:1|5|20G|1|/x\n'
+               '66562797_46|66562797|tl|gpu_v100|gpu|RUNNING|None|4:00:00|2026-12-10T15:00:00|gres/gpu:1|5|20G|1|/x\n'
+               '66579156|N/A|sh|gpu_v100|gpu|PENDING|Dependency|3:00:00|N/A|gres/gpu:1|5|50G|1|/a|b\n')
+        orig = slurm.run
+        slurm.run = lambda *a, **k: type('P', (), {'stdout': out})()
+        try:
+            t = slurm.squeue('me')
+        finally:
+            slurm.run = orig
+        self.assertEqual([x['master'] for x in t], ['66562797', '66562797', '66579156'])
+        self.assertEqual((t[1]['gpus'], t[1]['cpus'], t[1]['mem_gb'], t[2]['cmd']), (1, 5, 20.0, '/a|b'))
+
     def test_node_units(self):
         res = slurm.resources({'cpus-per-task': '5', 'mem': '50G', 'gres': 'gpu:1'})
         self.assertEqual(res, dict(cpus=5, gpus=1, mem_gb=50.0, nodes=1))

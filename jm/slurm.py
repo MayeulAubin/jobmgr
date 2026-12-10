@@ -180,7 +180,8 @@ def run(cmd, env=None, cwd=None, timeout=300, check=True):
     return p
 
 
-SQ_FMT = '%i|%A|%j|%P|%q|%T|%r|%l|%e|%b|%C|%m|%D|%o'
+# %F = array job id (also for started array tasks; %A is their own id on recent Slurm), job id for other jobs
+SQ_FMT = '%i|%F|%j|%P|%q|%T|%r|%l|%e|%b|%C|%m|%D|%o'
 
 
 def squeue(user):
@@ -190,7 +191,8 @@ def squeue(user):
         f = line.split('|', 13)
         if len(f) == 14:
             nodes = int(f[12]) if f[12].isdigit() else 1
-            tasks.append(dict(id=f[0], master=f[1], name=f[2], partition=f[3], qos=f[4], state=f[5], reason=f[6],
+            master = f[1] if f[1].isdigit() and f[1] != '0' else f[0].split('_')[0]
+            tasks.append(dict(id=f[0], master=master, name=f[2], partition=f[3], qos=f[4], state=f[5], reason=f[6],
                               limit=parse_time(f[7]), end=parse_ts(f[8]), gpus=gpus({'tres': f[9]}),
                               cpus=int(f[10]) if f[10].isdigit() else 1, mem_gb=mem_gb(f[11]), nodes=nodes,
                               cmd=f[13]))
