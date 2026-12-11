@@ -208,7 +208,7 @@ def overflow_evictions(st, tasks, cfg, limits):
 def schedule(st, tasks, now, cfg, limits):
     """[(action, jm id[, value])]: hold / release / requeue / submit, and (throttle, id, n) for arrays, in order.
     An array in Slurm is released in part: its throttle is set to the running tasks plus as many pending tasks as
-    fit (never above its own throttle), and it is held only when none fits."""
+    fit (never above its own throttle), and its pending tasks are held when none fits (running tasks go on)."""
     nowd = dt.datetime.fromtimestamp(now)
     win, bounds = window(nowd, cfg['night'], cfg['weekend']), boundaries(nowd, cfg['night'], cfg['weekend'])
     proj = {c: Proj(cfg['limits'].get(c), win, bounds) for c in cfg['classes']}
@@ -257,10 +257,8 @@ def schedule(st, tasks, now, cfg, limits):
             while lo < hi:
                 mid = (lo + hi + 1) // 2
                 lo, hi = (mid, hi) if P.fits(mid * w, end) else (lo, mid - 1)
-            if lo == 0:                                  # none fits: throttle to the running tasks, or hold
-                if nrun and j.get('throttle') != nrun:
-                    acts.append(('throttle', j['id'], nrun))
-                elif not nrun and not held:
+            if lo == 0:                                  # none fits: hold the pending tasks (running ones go on);
+                if not held:                             # a throttle at nrun would let Slurm refill each freed slot
                     acts.append(('hold', j['id']))
                 continue
             P.add(lo * w, end)

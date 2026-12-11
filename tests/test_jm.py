@@ -275,7 +275,16 @@ class Scheduling(unittest.TestCase):
             t.update(state='RUNNING', end=now + 3600)
         for t in tasks[8:]:
             t['reason'] = 'JobArrayTaskLimit'
-        self.assertEqual(sched.schedule(st, tasks, now, cfg, {'gpu': 100}), [])       # full: nothing to change
+        self.assertEqual(sched.schedule(st, tasks, now, cfg, {'gpu': 100}), [('hold', jid)])   # full: hold the pending tasks, or Slurm refills freed slots
+        st['jobs'][jid]['held'] = True
+        for t in tasks[8:]:
+            t['reason'] = 'JobHeldUser'
+        self.assertEqual(sched.schedule(st, tasks, now, cfg, {'gpu': 100}), [])       # held, still full: nothing
+        tasks[0]['state'] = 'COMPLETED'
+        self.assertEqual(sched.schedule(st, tasks, now, cfg, {'gpu': 100}), [('release', jid)])   # a slot frees: 1 more
+        tasks[0]['state'] = 'RUNNING'
+        for t in tasks[8:]:
+            t['reason'] = 'JobArrayTaskLimit'
         st2 = st_of()
         sched.capture(st2, tasks[8:], cfg, {'gpu': 100}, now, force=True, throttles={'a': 1})
         self.assertEqual(sched.schedule(st2, tasks[8:], now, cfg, {'gpu': 100})[0][2], 1)
