@@ -168,7 +168,10 @@ def sbatch(j):
     p = slurm.run(['sbatch', '--parsable'] + args, env=env, cwd=j['cwd'], check=False)
     if p.returncode:
         raise slurm.SlurmError(p.stderr.strip()[-500:])
-    return p.stdout.strip().split(';')[0]
+    sid = p.stdout.strip().split(';')[0]
+    if not sid.isdigit():                          # e.g. --help/--usage: sbatch exits 0 and prints text, no job
+        raise slurm.SlurmError(f'sbatch returned no job id: {p.stdout.strip()[:200]}')
+    return sid
 
 
 def evict(st, j):
@@ -662,19 +665,21 @@ COLS = [('id', 'ID', 0, False), ('group', 'GROUP', 0, True), ('name', 'NAME', 3,
 
 
 def table(rows, width):
+    # a cell is one line of at most 60 chars: a junk value (e.g. a stored error text) must not blow up the layout
+    rows = [{k: (str(v).splitlines() or [''])[0][:60] for k, v in r.items()} for r in rows]
     cols = list(COLS)
     W = {k: max([len(h)] + [len(str(r[k])) for r in rows]) for k, h, _, _ in cols}
-    def used():
-        return sum(W[c[0]] for c in cols) + 2 * (len(cols) - 1)
-    for floor in (14, None):                       # shrink flexible columns, then drop columns, then shrink more
-        while used() > width:
-            flex = [c for c in cols if c[3] and W[c[0]] > (floor or len(c[1]) + 2)]
-            if flex:
-                W[max(flex, key=lambda c: W[c[0]])[0]] -= 1
-            elif floor and any(c[2] for c in cols):
-                cols.remove(max(cols, key=lambda c: c[2]))
-            else:
-                break
+    def used(w):
+        return sum(w[c[0]] for c in cols) + 2 * (len(cols) - 1)
+    # drop columns only while the table cannot fit with flexible columns at 14, then shrink those from full width
+    while used({c[0]: min(W[c[0]], 14) if c[3] else W[c[0]] for c in cols}) > width \
+            and any(c[2] for c in cols):
+        cols.remove(max(cols, key=lambda c: c[2]))
+    while used(W) > width:
+        flex = [c for c in cols if c[3] and W[c[0]] > len(c[1]) + 2]
+        if not flex:
+            break
+        W[max(flex, key=lambda c: W[c[0]])[0]] -= 1
     def fmt(vals):
         return '  '.join(str(v)[:W[c[0]]].ljust(W[c[0]]) for c, v in zip(cols, vals)).rstrip()
     return [fmt([c[1] for c in cols])] + [fmt([r[c[0]] for c in cols]) for r in rows]

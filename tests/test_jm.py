@@ -36,6 +36,26 @@ def st_of(*jobs):
     return {'seq': 100, 'jobs': {j['id']: j for j in jobs}, 'groups': {}, 'finished': {}}
 
 
+class Table(unittest.TestCase):
+    def test_fills_width(self):
+        from jm import cli
+        row = {k: 'x' for k, *_ in cli.COLS} | {'name': 'n' * 80, 'part': 'p' * 30, 'info': 'i' * 40}
+        for width in (60, 90, 130, 200):
+            lines = cli.table([row], width)
+            self.assertLessEqual(max(map(len, lines)), width)
+            self.assertGreaterEqual(len(lines[1]), width - 14, width)   # dropping a column never leaves a wide gap
+        self.assertIn('PARTITION', cli.table([row], 200)[0])
+
+    def test_sbatch_needs_job_id(self):
+        from unittest import mock
+        from jm import cli
+        out = subprocess.CompletedProcess([], 0, 'Usage: sbatch [OPTIONS(0)...]\n', '')
+        with mock.patch.object(slurm, 'run', return_value=out):
+            self.assertRaises(slurm.SlurmError, cli.sbatch, dict(args=['--help'], cwd='.'))
+        with mock.patch.object(slurm, 'run', return_value=subprocess.CompletedProcess([], 0, '123;cca\n', '')):
+            self.assertEqual(cli.sbatch(dict(args=['s.sh'], cwd='.')), '123')
+
+
 class Parsing(unittest.TestCase):
     def test_time(self):
         self.assertEqual(slurm.parse_time('90'), 90)
