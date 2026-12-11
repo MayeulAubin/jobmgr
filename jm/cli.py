@@ -346,7 +346,9 @@ def cycle(cfg, dry=False):
                     j['throttle'] = act[2]
                     log(f'throttle {jid} {j["name"]} ({j["slurm_id"]}) -> {act[2]} tasks at once')
                 else:
-                    slurm.run(['scontrol', a, j['slurm_id']])
+                    p = slurm.run(['scontrol', a, j['slurm_id']], check=False)
+                    if p.returncode and 'already finished' not in p.stderr:   # arrays: finished tasks refuse, rest done
+                        raise slurm.SlurmError(p.stderr.strip()[-500:])
                     j['held'] = a == 'hold'
                     if a == 'release':
                         j['since'] = time.time()
