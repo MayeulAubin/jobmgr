@@ -1,6 +1,31 @@
 # Edited by `jm` commands as well as by hand; the daemon re-reads it every sweep. See README.md.
+default_priority: 50
+exempt:
+  interactive: true
+  jobs:
+  - '3853140'
+  match: {}
 interval_minutes: 30
-sweep_seconds: 60
+jobs:
+  adopt:
+  - '3864685'
+  - '3864687'
+  - '3864690'
+  priority:
+    '3864685': 62.0
+    '3864687': 61.0
+    '3864690': 60.0
+    '3865420': 60.0
+    '3865429': 60.0
+    '3865430': 60.0
+limits:
+  night: 6
+  night_below_50: 12
+  night_below_75: 9
+  office: 3
+  office_test_extra: 2
+notify:
+  command: null
 office:
   days:
   - 1
@@ -8,242 +33,60 @@ office:
   - 3
   - 4
   - 5
-  start: 08:30
   end: '19:30'
   holidays: []
-limits:
-  office: 3
-  office_test_extra: 2
-  night: 6
-  night_below_75: 9
-  night_below_50: 12
-test_max_minutes: 60
-unscheduled_max: 3
-protect_office_hours: true
-default_priority: 50
+  start: 08:30
+priority_rules:
+- match:
+    name: ^v1d_hi
+  priority: 55.0
+- match:
+    name: ^esr
+  priority: 55.0
+- match:
+    name: ^b8t1024_
+  priority: 62.0
+- match:
+    name: ^fofredo_\d+_nt40_r2_
+  note: fof_redo fiducial nt40_r2
+  priority: 75.0
+- match:
+    name: ^fofredo_
+  note: fof_redo other configs
+  priority: 55.0
+- match:
+    name: ^b7_loop
+  priority: 60.0
 projects:
-  viz:
-    match:
-      workdir: ^(/home/aubin|/home/aubin/data|/automnt/data100/aubin)/Visualisation
-      name: ^(viz|vizdm|ea_|tl_|v_)
-    priority: 88
-  lulo:
-    match:
-      workdir: ^/home/aubin/sCOLA_LULO
   fof_redo:
     match:
       name: ^fofredo_
-    paused: true
+  lulo:
+    match:
+      workdir: ^/home/aubin/sCOLA_LULO
+  other: {}
+  ref12:
+    match:
+      command: ref_12_seed10010
+      name: ^(val_halos_12|halos_12)
+    priority: 72
   ref12_gadget:
     match:
       name: ^ref_gadget_12
-    priority: 72
     max_jobs: 1
-  ref12:
-    match:
-      name: ^(val_halos_12|halos_12)
-      command: ref_12_seed10010
     priority: 72
   silmarilli_val:
     match:
       workdir: (/home/aubin/data|/automnt/data100/aubin)/Silmarilli
-  other: {}
-priority_rules:
-- match:
-    name: ^fofredo_\d+_nt40_r2_
-  priority: 75.0
-  note: fof_redo fiducial nt40_r2
-- match:
-    name: ^fofredo_
-  priority: 55.0
-  note: fof_redo other configs
-- match:
-    name: ^b7_loop
-  priority: 60.0
-exempt:
-  interactive: true
-  jobs: []
-  match: {}
-jobs:
-  adopt:
-  - '3849810'
-  - '3849813'
-  - '3849815'
-  - '3849822'
-  - '3849823'
-  - '3849825'
-  - '3849826'
-  - '3849828'
-  - '3849829'
-  - '3849830'
-  - '3849831'
-  - '3853140'
-  - '3854662'
-  - '3860214'
-  - '3860215'
-  - '3854536'
-  - '3854538'
-  - '3853187'
-  - '3853189'
-  - '3853191'
-  - '3853193'
-  - '3860769'
-  - '3860772'
-  - '3861241'
-  - '3861243'
-  - '3861245'
-  - '3861247'
-  - '3861249'
-  - '3861251'
-  - '3861490'
-  - '3861611'
-  - '3861612'
-  - '3861910'
-  - '3861916'
-  - '3861919'
-  - '3861924'
-  - '3861925'
-  - '3861926'
-  - '3861927'
-  - '3861928'
-  - '3861929'
-  - '3861930'
-  - '3861931'
-  - '3861932'
-  - '3861933'
-  - '3861934'
-  - '3861940'
-  - '3861946'
-  - '3862060'
-  priority:
-    '3853140': 56.0
-    '3853187': 56.0
-    '3853189': 56.0
-    '3853191': 56.0
-    '3853193': 56.0
-    '3854536': 56.0
-    '3854538': 56.0
-    '3854662': 60.0
-    '3860214': 59.0
-    '3860215': 59.0
-    '3860698': 58.0
-    '3860699': 58.0
-    '3860700': 58.0
-    '3860701': 58.0
-    '3860702': 58.0
-    '3860703': 58.0
-    '3860704': 58.0
-    '3860705': 58.0
-    '3860706': 58.0
-    '3860707': 58.0
-    '3860708': 58.0
-    '3860709': 58.0
-    '3860710': 58.0
-    '3860711': 58.0
-    '3860712': 58.0
-    '3860713': 58.0
-    '3860714': 58.0
-    '3860715': 58.0
-    '3860716': 58.0
-    '3860717': 58.0
-    '3860718': 58.0
-    '3860719': 58.0
-    '3860720': 58.0
-    '3860721': 58.0
-    '3860722': 58.0
-    '3860723': 58.0
-    '3860724': 58.0
-    '3860725': 58.0
-    '3860726': 58.0
-    '3860727': 58.0
-    '3860728': 58.0
-    '3860729': 58.0
-    '3860730': 58.0
-    '3860731': 58.0
-    '3860732': 58.0
-    '3860733': 58.0
-    '3860734': 58.0
-    '3860735': 58.0
-    '3860736': 58.0
-    '3860737': 58.0
-    '3860738': 58.0
-    '3860739': 58.0
-    '3860740': 58.0
-    '3860741': 58.0
-    '3860742': 58.0
-    '3860743': 58.0
-    '3860744': 58.0
-    '3860745': 58.0
-    '3860746': 58.0
-    '3860747': 58.0
-    '3860748': 58.0
-    '3860749': 58.0
-    '3860750': 58.0
-    '3860751': 58.0
-    '3860752': 58.0
-    '3860753': 58.0
-    '3860754': 58.0
-    '3860755': 58.0
-    '3860756': 58.0
-    '3860757': 58.0
-    '3860758': 58.0
-    '3860759': 58.0
-    '3860760': 58.0
-    '3860761': 58.0
-    '3860762': 58.0
-    '3860763': 58.0
-    '3860764': 58.0
-    '3860765': 58.0
-    '3860766': 58.0
-    '3860767': 58.0
-    '3860768': 58.0
-    '3860769': 58.0
-    '3860770': 58.0
-    '3860771': 58.0
-    '3860772': 58.0
-    '3861241': 56.0
-    '3861243': 56.0
-    '3861245': 56.0
-    '3861247': 56.0
-    '3861249': 56.0
-    '3861251': 56.0
-    '3861490': 88.0
-    '3861611': 88.0
-    '3861612': 88.0
-    '3861909': 88.0
-    '3861910': 88.0
-    '3861916': 88.0
-    '3861919': 88.0
-    '3861924': 70.0
-    '3861925': 70.0
-    '3861926': 88.0
-    '3861927': 70.0
-    '3861928': 70.0
-    '3861929': 70.0
-    '3861930': 70.0
-    '3861931': 70.0
-    '3861932': 70.0
-    '3861933': 70.0
-    '3861934': 70.0
-    '3861940': 70.0
-    '3861946': 70.0
-    '3862060': 70.0
+  viz:
+    match:
+      name: ^(viz|vizdm|ea_|tl_|v_)
+      workdir: ^(/home/aubin|/home/aubin/data|/automnt/data100/aubin)/Visualisation
+    priority: 88
+protect_office_hours: true
+sweep_seconds: 60
 test_approvals:
-- what: '3861490'
-  until: 2026-10-29T19:30
-- what: '3861611'
-  until: 2026-10-29T19:30
-- what: '3861612'
-  until: 2026-10-29T19:30
-- what: '3861909'
-  until: 2026-10-29T19:30
-- what: '3861910'
-  until: 2026-10-29T19:30
-- what: '3861916'
-  until: 2026-10-29T19:30
-- what: '3861919'
-  until: 2026-10-29T19:30
-- what: '3861926'
-  until: 2026-10-29T19:30
-notify:
-  command: null
+- what: all
+  until: 2026-11-05T19:30
+test_max_minutes: 60
+unscheduled_max: 3
