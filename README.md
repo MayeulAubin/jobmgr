@@ -131,7 +131,7 @@ Re-read at every cycle. Every key is optional (defaults in `jm/cli.py`, `DEFAULT
 | `hand_room`, `now_reserve`, `capture_at`, `capture_prio`, `auto_capture` | budget fractions and capture (0.10, 0.05, 0.99, 1000, false). |
 | `stall_after_min`, `max_stalled_frac`, `stall_backoff_min` | backfilling (20, 0.25, 60). |
 | `array_chunk`, `submit_per_cycle`, `default_time_min`, `retries`, `period` | (20, 50, 60, 0, 60 s) |
-| `daemon` | `partition`, `qos`, `account`, `time`, `mem` of the daemon job; it resubmits itself (afterany) after `max_runtime_h`. |
+| `daemon` | `partition`, `qos`, `account`, `time`, `mem` of the daemon job; it resubmits itself (afterany) after `max_runtime_h`. `"login": true`: run it as a detached process on the login node where you type `jm start` instead (for clusters whose compute nodes may not submit jobs); `jm stop` on that node; restart it by hand after a reboot. |
 | `mail`, `mail_to`, `daily_hour` | mails off by default; `true` sends restarts, stops, captures, repeated failures and a daily status (to `$USER` via `mail`, or `mail_to`). |
 | `test_lane`, `test_max_minutes` | class -> extra units for approved short jobs (none); their time limit (60 min). |
 | `watches`, `watch_period` | see below (1800 s). |

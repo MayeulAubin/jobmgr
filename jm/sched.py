@@ -156,7 +156,7 @@ def capture(st, tasks, cfg, limits, now, force=False, match=None, pin=False, hol
     for sid, ts in by_master(tasks).items():
         q, L = ts[0]['qos'], limits.get(ts[0]['qos'])
         cls = classify(ts[0]['partition'], cfg)
-        if sid in jm_sids or cls is None or (match and match not in ts[0]['name']):
+        if sid in jm_sids or cls is None or ts[0]['name'] == 'jm_daemon' or (match and match not in ts[0]['name']):
             continue
         if not force and (L is None or total[q] < cfg['capture_at'] * L):
             continue

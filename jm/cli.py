@@ -52,7 +52,8 @@ DEFAULTS = {
     'mail_to': '',
     'keep_done_days': 7,
     'daemon': {'partition': '', 'qos': '', 'account': '', 'time': '1-00:00:00', 'mem': '1G',
-               'max_runtime_h': 23},  # resubmits itself (afterany) after max_runtime_h
+               'max_runtime_h': 23,   # resubmits itself (afterany) after max_runtime_h
+               'login': False},       # true: a detached process on this login node instead (no Slurm job)
     'watches': [],
     'test_lane': {},               # {class: units} above the cap for approved short jobs (`jm approve`)
     'test_max_minutes': 60,        # time limit of a job that may use the test lane
@@ -382,7 +383,7 @@ def cycle(cfg, dry=False):
                     notes.append((f'job {jid} ({j["name"]}) refused 5 times by sbatch', str(e)))
         parts = sorted({p for d in cfg['classes'].values() for p in d.get('partitions', [])})
         st['snap'] = sched.snapshot(st, tasks, now, cfg, limits, slurm.partition_usage(parts) if parts else None)
-        st['daemon'] = dict(job=os.environ.get('SLURM_JOB_ID'), host=os.uname().nodename, beat=now, period=cfg['period'])
+        st['daemon'] = dict(job=os.environ.get('SLURM_JOB_ID') or f'pid {os.getpid()}', host=os.uname().nodename, beat=now, period=cfg['period'])
         purge(st, now, cfg)
         if not dry:
             save(st)
@@ -435,9 +436,30 @@ def run_watches(cfg, tasks):
     save(ws, 'watch.json')
 
 
+def login_daemon():
+    """(host, pid, alive) of the login-node daemon from daemon.pid; alive is None when it runs on another host."""
+    try:
+        host, pid = (HOME / 'daemon.pid').read_text().split()
+    except (FileNotFoundError, ValueError):
+        return None
+    if host != os.uname().nodename:
+        return host, int(pid), None
+    try:
+        os.kill(int(pid), 0)
+        return host, int(pid), True
+    except ProcessLookupError:
+        return host, int(pid), False
+
+
 def start_daemon(cfg, after=None):
     d = cfg['daemon']
     exe = f'{sys.executable} {Path(sys.argv[0]).resolve()} daemon'
+    if d['login']:                       # e.g. clusters where only login nodes may submit (AllocNodes)
+        with open(HOME / 'daemon_login.out', 'a') as out:
+            p = subprocess.Popen(exe.split(), stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True,
+                                 env=dict(os.environ, JM_HOME=str(HOME)))
+        (HOME / 'daemon.pid').write_text(f'{os.uname().nodename} {p.pid}\n')
+        return f'pid {p.pid} on {os.uname().nodename} (log {HOME / "daemon_login.out"})'
     args = ['sbatch', '--parsable', '-J', 'jm_daemon', '-c', '1', '--mem', d['mem'], '-t', d['time'],
             '-o', str(HOME / 'daemon_%j.out'), f'--export=ALL,JM_HOME={HOME}']
     for opt, k in (('-p', 'partition'), ('--qos', 'qos'), ('-A', 'account')):
@@ -472,7 +494,7 @@ def cmd_daemon(argv):
         if dt.datetime.now().hour >= cfg['daily_hour'] and last != today:
             (HOME / 'last_daily').write_text(today)
             mail(cfg, f'daily status {today}', render(status_data()))
-        if time.time() - start > cfg['daemon']['max_runtime_h'] * 3600:
+        if not cfg['daemon']['login'] and time.time() - start > cfg['daemon']['max_runtime_h'] * 3600:
             sid = start_daemon(cfg, after=os.environ.get('SLURM_JOB_ID'))
             log(f'time limit near: successor {sid} submitted, exiting')
             return 0
@@ -521,16 +543,30 @@ def cmd_capture(argv):
 
 def cmd_start(argv):
     """jm start [--capture [--pin] [NAME]]: submit the daemon (--capture: first adopt the existing jobs, see capture)"""
+    cfg = config()
+    if cfg['daemon']['login']:
+        ld = login_daemon()
+        if ld and ld[2] is not False:
+            print(f'jm daemon already running? pid {ld[1]} on {ld[0]} (daemon.pid)'); return 1
     sq = slurm.run(['squeue', '-u', USER, '-h', '-n', 'jm_daemon', '-o', '%i %T']).stdout.split()
     if sq:
         print(f'jm daemon already queued: {" ".join(sq)}'); return 1
     if '--capture' in argv:
         cmd_capture([a for a in argv if a != '--capture'])
-    print(f'jm daemon submitted: {start_daemon(config())}')
+    print(f'jm daemon started: {start_daemon(cfg)}')
     return 0
 
 
 def cmd_stop(argv):
+    ld = login_daemon()
+    if ld and ld[2] is None:
+        print(f'jm daemon runs on {ld[0]} (pid {ld[1]}): run jm stop there'); return 1
+    if ld and ld[2]:
+        os.kill(ld[1], 15)
+        (HOME / 'daemon.pid').unlink()
+        print(f'stopped pid {ld[1]}')
+    if config()['daemon']['login']:
+        return 0
     return slurm.run(['scancel', '-u', USER, '-n', 'jm_daemon'], check=False).returncode
 
 
