@@ -50,6 +50,8 @@ DEFAULTS = {
     'daemon': {'partition': '', 'qos': '', 'account': '', 'time': '1-00:00:00', 'mem': '1G',
                'max_runtime_h': 23},  # resubmits itself (afterany) after max_runtime_h
     'watches': [],
+    'test_lane': {},               # {class: units} above the cap for approved short jobs (`jm approve`)
+    'test_max_minutes': 60,        # time limit of a job that may use the test lane
 }
 USER = getpass.getuser()
 
@@ -180,7 +182,7 @@ def evict(st, j):
     save(st)
     slurm.run(['scancel', j['slurm_id']], check=False)
     log(f'evict {j["id"]} ({j["name"]}, slurm {j["slurm_id"]}) back to the queue')
-    j.update(state='queued', slurm_id=None, held=False, throttle=None, evicting=False)
+    j.update(state='queued', slurm_id=None, held=False, throttle=None, evicting=False, lane=False)
     save(st)
 
 
@@ -325,14 +327,26 @@ def cycle(cfg, dry=False):
                     tasks = [t for t in tasks if t['master'] != j['slurm_id']]
                     evict(st, j)
         acts = sched.schedule(st, tasks, now, cfg, limits)
+        req = sorted({act[1] for act in acts if act[0] == 'request'}, key=int)
+        for jid in set(req) - set(st.get('requests', [])):
+            j = st['jobs'][jid]
+            notes.append((f'test lane request: {jid} ({j["name"]}, {j["cls"]}, {mins(j["time"])}) waits for the cap',
+                          f'jm approve {jid}   (or: jm approve group:{j["group"]} / jm approve all)'))
+        if not dry:
+            st['requests'] = req
         for act in acts:
             a, jid = act[0], act[1]
             j = st['jobs'][jid]
+            if a == 'request':
+                continue
             if dry:
                 log(f'[dry] {a} {jid} {j["name"]} ({j["group"]}, {j["n"]} tasks){" -> %s" % act[2] if len(act) > 2 else ""}')
                 continue
             try:
-                if a == 'requeue':
+                if a == 'lane':
+                    j['lane'] = act[2]
+                    log(f'{jid} {j["name"]} {"in" if act[2] else "out of"} the test lane')
+                elif a == 'requeue':
                     j['not_before'] = now + cfg['stall_backoff_min'] * 60
                     evict(st, j)
                 elif a == 'submit':
@@ -565,6 +579,41 @@ def cmd_prio(argv):
     return 0
 
 
+def cmd_approve(argv):
+    """jm approve [all|ID|group:NAME] [--hours H]: let these short jobs use the test lane (config test_lane), until
+    the next window change by default. jm revoke all|ID|group:NAME withdraws an approval."""
+    hours = None
+    if '--hours' in argv:
+        i = argv.index('--hours')
+        hours, argv = float(argv[i + 1]), argv[:i] + argv[i + 2:]
+    what = argv[0] if argv else 'all'
+    cfg, now = config(), time.time()
+    if not cfg['test_lane']:
+        print('jm: no test lane in the config (test_lane: {class: units})', file=sys.stderr); return 2
+    if hours is not None:
+        until = now + hours * 3600
+    else:
+        b = sched.boundaries(dt.datetime.fromtimestamp(now), cfg['night'], cfg['weekend'])
+        until = b[0][0] if b else now + 12 * 3600
+    with locked():
+        st = load()
+        st['approvals'] = [a for a in st.get('approvals', []) if a['until'] > now and a['what'] != what]
+        st['approvals'].append(dict(what=what, until=until))
+        save(st)
+    print(f'approved {what} for the test lane until {dt.datetime.fromtimestamp(until):%a %H:%M}')
+    return 0
+
+
+def cmd_revoke(argv):
+    with locked():
+        st = load()
+        n = len(st.get('approvals', []))
+        st['approvals'] = [a for a in st.get('approvals', []) if a['what'] != argv[0]]
+        save(st)
+    print(f'revoked {n - len(st["approvals"])} approval(s)')
+    return 0
+
+
 def cmd_ls(argv):
     """jm ls [-a] [group]   (-a: finished jobs too)"""
     st, groups = load(), config()['groups']
@@ -705,6 +754,12 @@ def render(d, width=120, height=None):
         out.append('running caps (jm jobs): ' + ', '.join(
             f'{c} {v["running"]:g}/{v["cap"] if v["cap"] is not None else "-"} {units.get(c, "jobs")} '
             f'(pending {v["pending"]:g}, held {v["held"]:g})' for c, v in s['classes'].items()))
+        lanes = [f'{c} {v["lane"]:g}/{v["lane_cap"]:g}' for c, v in s['classes'].items() if v.get('lane_cap')]
+        if lanes:
+            out.append('test lane: ' + ', '.join(lanes) + '; approved: ' + (', '.join(
+                f'{a["what"]} until {dt.datetime.fromtimestamp(a["until"]):%a %H:%M}' for a in s['approvals']) or 'none'))
+        if s.get('requests'):
+            out.append('waiting for approval (jm approve ID): ' + ', '.join(f'{r["id"]} {r["name"]}' for r in s['requests']))
         if s.get('partitions'):
             out.append('partitions (all users; mine = my running jobs):')
             for p, u in sorted(s['partitions'].items()):
@@ -752,7 +807,7 @@ def cmd_status(argv):
 
 
 COMMANDS = {'submit': cmd_submit, 'ls': cmd_ls, 'status': cmd_status, 'cancel': cmd_cancel, 'prio': cmd_prio,
-            'capture': cmd_capture,
+            'capture': cmd_capture, 'approve': cmd_approve, 'revoke': cmd_revoke,
             'cycle': cmd_cycle, 'daemon': cmd_daemon, 'start': cmd_start, 'stop': cmd_stop}
 
 

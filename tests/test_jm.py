@@ -186,6 +186,29 @@ class Scheduling(unittest.TestCase):
         tasks = tasks[-1:]                                    # the 4 running jobs ended
         self.assertEqual(sched.schedule(st_of(pend), tasks, now, CFG, {'gpu': 100}), [('release', '9')])
 
+    def test_test_lane(self):
+        """Day cap 4 full, lane of 2 GPUs: approved short jobs (group T) go to the lane, a long approved one does not,
+        an unapproved short one is a request; a running lane job counts in the lane, not in the cap."""
+        now = ts(0, 12)
+        cfg = dict(CFG, test_lane={'gpu': 2}, test_max_minutes=60)
+        run = [job(i, 'slurm', sid=str(i), time=600) for i in range(4)]
+        tasks = [task(str(i), 'RUNNING', end=now + 36000) for i in range(4)]
+        q = [job(10, group='T', time=30), job(11, group='T', time=600), job(12, time=30), job(13, group='T', time=60),
+             job(14, group='T', time=30)]
+        st = dict(st_of(*run, *q), approvals=[dict(what='group:T', until=now + 3600)])
+        self.assertEqual(sched.schedule(st, tasks, now, cfg, {'gpu': 100}),
+                         [('submit', '10'), ('lane', '10', True), ('request', '12'), ('submit', '13'), ('lane', '13', True)])
+        lane = job(10, 'slurm', sid='10', time=30, group='T', lane=True)
+        tasks.append(task('10', 'RUNNING', end=now + 1800))
+        st = dict(st_of(*run, lane, *q[1:]), approvals=[dict(what='all', until=now + 3600)])
+        self.assertEqual([a for a in sched.schedule(st, tasks, now, cfg, {'gpu': 100}) if a[0] == 'submit'],
+                         [('submit', '12')])                    # one lane slot left; 11 too long
+        st['approvals'][0]['until'] = now - 1                  # expired: nothing more
+        self.assertEqual([a[0] for a in sched.schedule(st, tasks, now, cfg, {'gpu': 100})], ['request'] * 3)
+        tasks[:4] = []                                         # cap free again: a lane job pending in Slurm moves back
+        pend = job(20, 'slurm', sid='20', time=30, lane=True, since=now)
+        self.assertEqual(sched.schedule(st_of(pend), [task('20')], now, cfg, {'gpu': 100}), [('lane', '20', False)])
+
     def test_priority_and_feed_cap(self):
         now = ts(2, 22)                                       # Friday night: cap 12
         q = [job(i, prio=i % 3, time=30) for i in range(20)]

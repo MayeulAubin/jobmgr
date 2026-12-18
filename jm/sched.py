@@ -16,6 +16,9 @@ in Slurm as probes; the other stalled jobs go back to the jm queue (retried afte
 priority group of hard-to-place jobs (4 GPUs each) keeps a probe in the Slurm queue while lower priority groups use the
 cap. The cap can be exceeded by at most the probes, if they start. Pending jm jobs that would overflow a later window
 (e.g. a 3 h job at 04:30) are held (scontrol hold), or sent back to the queue if stalled, and released when they fit.
+Test lane: config test_lane = {class: units} on top of the cap, for short jobs (time limit <= test_max_minutes) you
+approved (`jm approve`, until a deadline). A job uses the lane only when it does not fit the cap; it is flagged `lane`
+and counts in the lane until it ends. A short job blocked by the cap without approval is listed as a request.
 """
 from __future__ import annotations
 
@@ -212,6 +215,8 @@ def schedule(st, tasks, now, cfg, limits):
     nowd = dt.datetime.fromtimestamp(now)
     win, bounds = window(nowd, cfg['night'], cfg['weekend']), boundaries(nowd, cfg['night'], cfg['weekend'])
     proj = {c: Proj(cfg['limits'].get(c), win, bounds) for c in cfg['classes']}
+    lane = {c: Proj(dict.fromkeys(('day', 'night', 'weekend'), u), win, bounds) for c, u in cfg.get('test_lane', {}).items()}
+    appr = [a for a in st.get('approvals', []) if a['until'] > now]
     groups, jobs, bm = cfg['groups'], st['jobs'], by_master(tasks)
     total = Counter(t['qos'] for t in tasks)
     stall_s = cfg['stall_after_min'] * 60
@@ -228,7 +233,7 @@ def schedule(st, tasks, now, cfg, limits):
             nrun = 0
             for t in ts:
                 if t['state'] in RUN:
-                    P.add(w, t['end'] or end_of(t['limit'])); nrun += 1
+                    (j.get('lane') and lane.get(j['cls']) or P).add(w, t['end'] or end_of(t['limit'])); nrun += 1
                 elif t['state'] == 'PENDING' and (t['reason'] not in IDLE or (t['reason'] == 'JobHeldUser' and j.get('held'))
                                                   or (arr and t['reason'] == 'JobArrayTaskLimit')):
                     pend.append(t)
@@ -248,6 +253,22 @@ def schedule(st, tasks, now, cfg, limits):
 
     cands.sort(key=lambda c: (-prio(c[0], groups), c[0]['state'] != 'slurm', c[0]['seq']))
     acts, nsub, probes = [], 0, Counter()
+
+    def place(j, P, units, end):
+        """Count a job in the cap if it fits, else in its class's test lane if approved and short (appends the lane
+        flag change). False if neither: a short unapproved job is then a request."""
+        L = lane.get(j.get('cls'))
+        short = L is not None and j.get('time') is not None and j['time'] <= cfg.get('test_max_minutes', 60)
+        ok = any(a['what'] in ('all', j['id'], 'group:' + j['group']) for a in appr)
+        where = 'cap' if P.fits(units, end) else 'lane' if short and ok and L.fits(units, end) else None
+        if where is None:
+            if short and not ok:
+                acts.append(('request', j['id']))
+            return False
+        (L if where == 'lane' else P).add(units, end)
+        if (where == 'lane') != bool(j.get('lane')):
+            acts.append(('lane', j['id'], where == 'lane'))
+        return True
     for j, units, held, stall in cands:
         c, end = j.get('cls'), end_of(j['time'])
         P = proj.get(c) or Proj({}, win, bounds)
@@ -276,8 +297,7 @@ def schedule(st, tasks, now, cfg, limits):
             else:
                 acts.append(('requeue', j['id']))
         elif j['state'] == 'slurm':
-            if P.fits(units, end):
-                P.add(units, end)
+            if place(j, P, units, end):
                 if held:
                     acts.append(('release', j['id']))
             elif not held:
@@ -287,10 +307,10 @@ def schedule(st, tasks, now, cfg, limits):
             if (c, j['group']) in stalled_groups or nsub >= cfg['submit_per_cycle'] \
                     or total[q] + j['n'] > feed_cap(limits.get(q), cfg):
                 continue
-            if P.fits(units, end):
-                P.add(units, end)
+            n = len(acts)
+            if place(j, P, units, end):
                 total[q] += j['n']; nsub += 1
-                acts.append(('submit', j['id']))
+                acts.insert(n, ('submit', j['id']))      # before its lane flag
     return acts
 
 
@@ -300,7 +320,8 @@ def snapshot(st, tasks, now, cfg, limits, usage=None):
     win, bounds = window(nowd, cfg['night'], cfg['weekend']), boundaries(nowd, cfg['night'], cfg['weekend'])
     jm_sids = {j['slurm_id']: j for j in st['jobs'].values() if j['state'] == 'slurm'}
     qos = defaultdict(lambda: {'total': 0, 'hand': 0})
-    cls = {c: {'running': 0, 'pending': 0, 'held': 0, 'cap': cfg['limits'].get(c, {}).get(win)} for c in cfg['classes']}
+    cls = {c: {'running': 0, 'pending': 0, 'held': 0, 'cap': cfg['limits'].get(c, {}).get(win),
+               'lane': 0, 'lane_cap': cfg.get('test_lane', {}).get(c)} for c in cfg['classes']}
     grp = defaultdict(Counter)
     per_job = defaultdict(lambda: {'running': 0, 'pending': 0, 'held': 0, 'reasons': Counter()})
     hand = {}
@@ -323,7 +344,7 @@ def snapshot(st, tasks, now, cfg, limits, usage=None):
         if k == 'pending':
             per_job[j['id']]['reasons'][t['reason']] += 1
         if j.get('cls') in cls:
-            cls[j['cls']][k] += j.get('w', 1)
+            cls[j['cls']]['lane' if j.get('lane') and k != 'held' else k] += j.get('w', 1)
     for j in st['jobs'].values():
         if j['state'] != 'slurm':
             grp[j['group']][j['state']] += j.get('n', 1)
@@ -335,9 +356,10 @@ def snapshot(st, tasks, now, cfg, limits, usage=None):
     for q, d in qos.items():
         d['limit'] = limits.get(q)
     for v in cls.values():
-        for k in ('running', 'pending', 'held'):
+        for k in ('running', 'pending', 'held', 'lane'):
             v[k] = round(v[k], 2)
-    return dict(time=now, window=win, next=bounds[0] if bounds else None, qos=dict(qos), classes=cls, partitions=parts,
+    return dict(time=now, window=win, approvals=[a for a in st.get('approvals', []) if a['until'] > now],
+                requests=[dict(id=i, name=st['jobs'][i]['name']) for i in st.get('requests', []) if i in st['jobs']], next=bounds[0] if bounds else None, qos=dict(qos), classes=cls, partitions=parts,
                 units={c: d.get('count', 'jobs') for c, d in cfg['classes'].items()},
                 groups={g: dict(c) for g, c in grp.items()},
                 hand={i: dict(h, reasons=None, reason=h['reasons'].most_common(1)[0][0] if h['reasons'] else '')

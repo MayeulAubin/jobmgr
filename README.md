@@ -36,6 +36,8 @@ jm ls [-a] [GROUP]                     # jm jobs (-a: finished ones too)
 jm prio ID[,ID..]|group:NAME N         # group:NAME sets the group default
 jm cancel ID[,ID..]|group:NAME
 jm capture [--pin] [--holds] [--dry-run] [NAME]  # adopt jobs you submitted without jm (see below)
+jm approve [all|ID|group:NAME] [--hours H]       # test lane: let these short jobs go over the cap (see below)
+jm revoke all|ID|group:NAME
 jm start [--capture [--pin]] | jm stop # submit / cancel the daemon (--capture: adopt the existing jobs first)
 jm cycle [--dry-run]                   # one scheduling pass by hand (--dry-run: print what it would do)
 ```
@@ -93,6 +95,12 @@ in Slurm as probes; the other stalled jobs go back to the jm queue for `stall_ba
 Slurm queue while B fills the cap, and A gets the room back as soon as its jobs start. The cap can be exceeded by the
 probes, if they start.
 
+**Test lane**: `"test_lane": {"gpu": 1}` gives each listed class that many units on top of its cap, for short jobs
+(time limit at most `test_max_minutes`, 60) that you approved with `jm approve` (by default until the next window
+change, e.g. tonight 20:00; `--hours H` otherwise). A job goes to the lane only when it does not fit the cap; it then
+counts in the lane until it ends. A short job blocked by the cap and not approved is a request: `jm status` lists it
+(and it is mailed once if mail is on), so you can approve it while you wait for a test.
+
 ## Configuration: `$JM_HOME/config.json`
 
 Re-read at every cycle. Every key is optional (defaults in `jm/cli.py`, `DEFAULTS`). An example, for a cluster with
@@ -125,6 +133,7 @@ Re-read at every cycle. Every key is optional (defaults in `jm/cli.py`, `DEFAULT
 | `array_chunk`, `submit_per_cycle`, `default_time_min`, `retries`, `period` | (20, 50, 60, 0, 60 s) |
 | `daemon` | `partition`, `qos`, `account`, `time`, `mem` of the daemon job; it resubmits itself (afterany) after `max_runtime_h`. |
 | `mail`, `mail_to`, `daily_hour` | mails off by default; `true` sends restarts, stops, captures, repeated failures and a daily status (to `$USER` via `mail`, or `mail_to`). |
+| `test_lane`, `test_max_minutes` | class -> extra units for approved short jobs (none); their time limit (60 min). |
 | `watches`, `watch_period` | see below (1800 s). |
 
 ### Watches
@@ -156,7 +165,7 @@ to your terminal.
 
 ## Files in `$JM_HOME`
 
-`config.json` (yours), `state.json` (jobs, groups, last snapshot), `env/` (environments of queued jobs),
+`config.json` (yours), `state.json` (jobs, groups, test lane approvals, last snapshot), `env/` (environments of queued jobs),
 `watch.json`, `history.jsonl` (finished jobs after `keep_done_days`), `daemon_<jobid>.out` (daemon log), `lock`.
 
 Queued jobs live only in `state.json`, written (atomically) after every submission, hold, release, throttle change
