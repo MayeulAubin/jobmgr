@@ -4,7 +4,6 @@ jobs), watch.json, history.jsonl, daemon_<jobid>.out."""
 from __future__ import annotations
 
 import datetime as dt
-import fcntl
 import getpass
 import hashlib
 import json
@@ -19,6 +18,11 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import sched, slurm
+
+try:
+    import fcntl
+except ImportError:                # Windows: only `jm status <host>` (over ssh) works there, it never takes the lock
+    fcntl = None
 
 HOME = Path(os.environ.get('JM_HOME', '~/.jm')).expanduser()
 DEFAULTS = {
@@ -70,6 +74,8 @@ def config():
 
 @contextmanager
 def locked():
+    if fcntl is None:
+        raise SystemExit('jm: no fcntl on this system (Windows): only `jm status <host>` works here')
     HOME.mkdir(parents=True, exist_ok=True)
     with open(HOME / 'lock', 'a') as f:
         fcntl.flock(f, fcntl.LOCK_EX)
